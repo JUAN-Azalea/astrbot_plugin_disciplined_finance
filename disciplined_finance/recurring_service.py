@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from .domain import (
+    FinanceError,
+    iso_utc,
+    next_recurring_datetime,
+    parse_amount,
+    parse_time,
+    tzinfo,
+    utc_now,
+)
+from .ledger_service import LedgerService
+from .storage import Storage
+
+
+class RecurringService:
+    def __init__(self, storage: Storage, ledger_service: LedgerService):
+        self.storage = storage
+        self.ledger_service = ledger_service
+
+    def create(
+        self,
+        ledger_id: int,
+        *,
+        flow_type: str,
+        amount: str,
+        category_id: int | None,
+        note: str,
+        frequency: str,
+        time_local: str,
+        timezone_name: str,
+        weekday: int | None = None,
+        day_of_month: int | None = None,
+        month: int | None = None,
+        day: int | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
+        if flow_type not in {"income", "expense"}:
+            raise FinanceError("固定收支只能是 income 或 expense。")
+        if frequency not in {"daily", "weekly", "monthly", "yearly"}:
+            raise FinanceError("频率必须是 daily、weekly、monthly 或 yearly。")
+        local_zone = tzinfo(timezone_name)
+        now_local = utc_now().astimezone(local_zone)
+        run_time = parse_time(time_local)
+        next_local = next_recurring_datetime(
+            now_local, frequency, run_time, weekday=weekday, day_of_month=day_of_month, month=month, day=day
+        )
+        values = {
+            "flow_type": flow_type,
+            "amount_minor": parse_amount(amount),
+            "category_id": category_id,
+            "note": note,
+            "frequency": frequency,
+            "weekday": weekday,
+            "day_of_month": day_of_month,
+            "month": month,
+            "day": day,
+            "time_local": time_local,
+            "timezone": timezone_name,
+            "start_date": start_date,
+            "end_date": end_date,
+            "next_run_at": iso_utc(next_local),
+            "enabled": 1,
+            "created_at": iso_utc(utc_now()),
+            "updated_at": iso_utc(utc_now()),
+        }
+        return self.storage.create_recurring(ledger_id, values)
+
+    def execute_due(self, limit: int = 100) -> list[dict[str, Any]]:
+        now = iso_utc(utc_now())
+        results: list[dict[str, Any]] = []
+        for rule in self.storage.due_recurring(now, limit):
+            run_at = datetime.fromisoformat(rule["next_run_at"])
+            key = f"recurring:{rule['id']}:{rule['next_run_at']}"
+            ledger = self.storage.get_ledger(int(rule["ledger_id"]))
+            category_name = "其他"
+            if rule.get("category_id"):
+                categories = self.storage.list_categories(int(rule["ledger_id"]), include_archived=True)
+                category_name = next((item["name"] for item in categories if item["id"] == rule["category_id"]), "其他")
+            row = self.ledger_service.record(
+                ledger["platform"],
+                ledger["user_id"],
+                flow_type=rule["flow_type"],
+                amount=format(
+                    Decimal(int(rule["amount_minor"]))
+                    / Decimal(10 ** int(ledger["currency_precision"])),
+                    "f",
+                ),
+                category=category_name,
+                note=rule["note"],
+                occurred_at=rule["next_run_at"],
+                source="recurring",
+                idempotency_key=key,
+            )
+            results.append(row)
+            local_after = run_at.astimezone(tzinfo(rule["timezone"]))
+            next_local = next_recurring_datetime(
+                local_after,
+                rule["frequency"],
+                parse_time(rule["time_local"]),
+                weekday=rule["weekday"],
+                day_of_month=rule["day_of_month"],
+                month=rule["month"],
+                day=rule["day"],
+            )
+            self.storage.update_recurring(int(rule["ledger_id"]), int(rule["id"]), next_run_at=iso_utc(next_local))
+        return results
