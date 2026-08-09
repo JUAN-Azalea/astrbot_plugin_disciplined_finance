@@ -16,6 +16,11 @@ from .disciplined_finance.domain import (
     DEFAULT_TIMEZONE,
     FinanceError,
     format_amount,
+    iso_utc,
+    next_recurring_datetime,
+    parse_time,
+    tzinfo,
+    utc_now,
 )
 from .disciplined_finance.goal_service import GoalService
 from .disciplined_finance.ledger_service import LedgerService
@@ -273,7 +278,7 @@ class DisciplinedFinancePlugin(Star):
         raise FinanceError("固定收支变更请使用自然语言或 LLM Tool；命令查询使用 /finance recurring list。")
 
     def _confirm(self, event: AstrMessageEvent, token: str) -> str:
-        storage, ledger_service, _, goal_service, recurring_service, _ = self._services()
+        storage, ledger_service, category_service, goal_service, recurring_service, _ = self._services()
         action_type, payload = storage.consume_pending(self._ledger_id(event), token)
         platform, sender = self._identity(event)
         if action_type == "reversal":
@@ -288,6 +293,70 @@ class DisciplinedFinancePlugin(Star):
         if action_type == "recurring_create":
             rule = recurring_service.create(self._ledger_id(event), **payload)
             return f"已创建固定收支规则 #{rule['id']}，下一次执行：{rule['next_run_at']}。"
+        if action_type == "recurring_change":
+            rule = storage.recurring(self._ledger_id(event), int(payload["rule_id"]))
+            action = payload["action"]
+            if action == "pause":
+                storage.update_recurring(self._ledger_id(event), int(rule["id"]), enabled=0)
+                return f"固定收支规则 #{rule['id']} 已暂停。"
+            if action == "resume":
+                storage.update_recurring(self._ledger_id(event), int(rule["id"]), enabled=1)
+                return f"固定收支规则 #{rule['id']} 已恢复。"
+            storage.update_recurring(self._ledger_id(event), int(rule["id"]), enabled=0)
+            return f"固定收支规则 #{rule['id']} 已归档。"
+        if action_type == "goal_change":
+            action = payload["action"]
+            if action == "archive":
+                goal_service.archive(self._ledger_id(event), int(payload["goal_id"]))
+                return f"攒钱目标 #{payload['goal_id']} 已归档。"
+            goal_service.edit(
+                self._ledger_id(event),
+                int(payload["goal_id"]),
+                name=payload.get("name") or None,
+                target_amount=payload.get("target_amount") or None,
+                deadline=payload.get("deadline") or None,
+                priority=payload.get("priority"),
+            )
+            return f"攒钱目标 #{payload['goal_id']} 已更新。"
+        if action_type == "category_change":
+            action = payload["action"]
+            ledger_id = self._ledger_id(event)
+            if action == "rename":
+                category_service.rename(ledger_id, int(payload["category_id"]), payload["name"])
+                return "分类已重命名。"
+            if action == "merge":
+                category_service.merge(ledger_id, int(payload["category_id"]), int(payload["target_id"]))
+                return "分类已合并，历史流水已指向保留分类。"
+            category_service.archive(ledger_id, int(payload["category_id"]))
+            return "分类已归档。"
+        if action_type == "report_subscription":
+            ledger_id = self._ledger_id(event)
+            if payload["action"] == "unsubscribe":
+                storage.delete_subscription(ledger_id, payload["frequency"])
+                return f"{payload['frequency']}报告订阅已取消。"
+            zone = tzinfo(DEFAULT_TIMEZONE)
+            now_local = utc_now().astimezone(zone)
+            frequency = payload["frequency"]
+            mapped = {"day": "daily", "week": "weekly", "month": "monthly"}
+            next_local = next_recurring_datetime(
+                now_local,
+                mapped[frequency],
+                parse_time(payload["time_local"]),
+                weekday=payload.get("weekday"),
+                day_of_month=now_local.day,
+            )
+            subscription = storage.create_or_update_subscription(
+                ledger_id,
+                {
+                    "frequency": frequency,
+                    "unified_msg_origin": payload["unified_msg_origin"],
+                    "time_local": payload["time_local"],
+                    "weekday": payload.get("weekday"),
+                    "timezone": DEFAULT_TIMEZONE,
+                    "next_run_at": iso_utc(next_local),
+                },
+            )
+            return f"{frequency}报告已订阅，下一次发送：{subscription['next_run_at']}。"
         raise FinanceError("待确认操作类型未知。")
 
     async def _tool_guard(self, event: AstrMessageEvent) -> tuple[str, str]:
@@ -380,8 +449,8 @@ class DisciplinedFinancePlugin(Star):
             await self._tool_guard(event)
             if action not in {"pause", "resume", "archive"}:
                 raise FinanceError("action 必须是 pause、resume 或 archive。")
-            self.storage.pending(self._ledger_id(event), "recurring_change", {"rule_id": rule_id, "action": action})  # type: ignore[union-attr]
-            yield event.plain_result("已生成固定收支变更待确认操作。")
+            token = self.storage.pending(self._ledger_id(event), "recurring_change", {"rule_id": rule_id, "action": action})  # type: ignore[union-attr]
+            yield event.plain_result(f"已生成固定收支变更待确认操作，令牌：{token}。")
         except FinanceError as exc:
             yield event.plain_result(f"操作未完成：{exc}")
 
