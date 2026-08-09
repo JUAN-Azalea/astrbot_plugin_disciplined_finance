@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import shlex
@@ -116,6 +117,16 @@ class DisciplinedFinancePlugin(Star):
         sender = str(event.get_sender_id())
         return platform, sender
 
+    def _message_idempotency_key(self, event: AstrMessageEvent, operation: dict[str, Any]) -> str | None:
+        message_obj = getattr(event, "message_obj", None)
+        message_id = getattr(message_obj, "message_id", None)
+        if message_id in (None, ""):
+            return None
+        platform, sender = self._identity(event)
+        normalized = json.dumps(operation, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+        return f"message:{platform}:{sender}:{message_id}:{digest}"
+
     def _private_error(self) -> str:
         return "账本功能只允许私聊使用，群聊请求不会读取账本。"
 
@@ -198,7 +209,10 @@ class DisciplinedFinancePlugin(Star):
                 platform, sender, flow_type=tokens[1].lower(), amount=tokens[2],
                 category=fields.get("category", "其他"), note=fields.get("note", ""),
                 occurred_at=fields.get("time"), source="command",
-                idempotency_key=f"command:{platform}:{sender}:{getattr(event, 'message_obj', None) and getattr(event.message_obj, 'message_id', '')}",
+                idempotency_key=self._message_idempotency_key(
+                    event,
+                    {"action": "record", "flow_type": tokens[1].lower(), "amount": tokens[2], "fields": fields},
+                ),
             )
             return ledger_service.render_transaction(row)
         if action == "list":
@@ -213,8 +227,8 @@ class DisciplinedFinancePlugin(Star):
         if action == "undo":
             if len(tokens) < 2:
                 raise FinanceError("用法：/finance undo 流水ID")
-            token = storage.pending(self._ledger_id(event), "reversal", {"transaction_id": int(tokens[1])})
             row = ledger_service.prepare_reversal(platform, sender, int(tokens[1]))
+            token = storage.pending(self._ledger_id(event), "reversal", {"transaction_id": int(tokens[1])})
             return f"请在 10 分钟内发送 /finance confirm {token} 确认撤销流水 #{row['id']}。"
         if action == "confirm":
             if len(tokens) < 2:
@@ -376,7 +390,27 @@ class DisciplinedFinancePlugin(Star):
         """
         try:
             platform, sender = await self._tool_guard(event)
-            row = self.ledger_service.record(platform, sender, flow_type=flow_type, amount=amount, category=category, note=note, occurred_at=occurred_at or None, source="ai")  # type: ignore[union-attr]
+            row = self.ledger_service.record(
+                platform,
+                sender,
+                flow_type=flow_type,
+                amount=amount,
+                category=category,
+                note=note,
+                occurred_at=occurred_at or None,
+                source="ai",
+                idempotency_key=self._message_idempotency_key(
+                    event,
+                    {
+                        "action": "record",
+                        "flow_type": flow_type,
+                        "amount": amount,
+                        "category": category,
+                        "note": note,
+                        "occurred_at": occurred_at,
+                    },
+                ),
+            )  # type: ignore[union-attr]
             yield event.plain_result(self.ledger_service.render_transaction(row))  # type: ignore[union-attr]
         except FinanceError as exc:
             yield event.plain_result(f"操作未完成：{exc}")
