@@ -15,6 +15,11 @@
     "description": "AI 请求超时（秒）",
     "default": 10
   },
+  "ai_batch_size": {
+    "type": "int",
+    "description": "发送给 AI 的流水明细分批大小",
+    "default": 20
+  },
   "chart_enabled": {
     "type": "bool",
     "description": "是否生成 HTML 报告图表",

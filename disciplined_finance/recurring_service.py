@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 
@@ -47,12 +47,23 @@ class RecurringService:
         local_zone = tzinfo(timezone_name)
         now_local = utc_now().astimezone(local_zone)
         run_time = parse_time(time_local)
+        if start_date:
+            try:
+                start = date.fromisoformat(start_date)
+            except ValueError as exc:
+                raise FinanceError("固定收支开始日期必须是 YYYY-MM-DD。") from exc
+            now_local = datetime.combine(start - date.resolution, time.min, local_zone)
+        if end_date:
+            try:
+                date.fromisoformat(end_date)
+            except ValueError as exc:
+                raise FinanceError("固定收支结束日期必须是 YYYY-MM-DD。") from exc
         next_local = next_recurring_datetime(
             now_local, frequency, run_time, weekday=weekday, day_of_month=day_of_month, month=month, day=day
         )
         values = {
             "flow_type": flow_type,
-            "amount_minor": parse_amount(amount),
+            "amount_minor": parse_amount(amount, int(self.storage.get_ledger(ledger_id)["currency_precision"])),
             "category_id": category_id,
             "note": note,
             "frequency": frequency,
@@ -76,6 +87,22 @@ class RecurringService:
         results: list[dict[str, Any]] = []
         for rule in self.storage.due_recurring(now, limit):
             run_at = datetime.fromisoformat(rule["next_run_at"])
+            local_run_at = run_at.astimezone(tzinfo(rule["timezone"]))
+            if rule.get("start_date") and local_run_at.date().isoformat() < rule["start_date"]:
+                next_local = next_recurring_datetime(
+                    datetime.combine(date.fromisoformat(rule["start_date"]) - date.resolution, time.min, local_run_at.tzinfo),
+                    rule["frequency"],
+                    parse_time(rule["time_local"]),
+                    weekday=rule["weekday"],
+                    day_of_month=rule["day_of_month"],
+                    month=rule["month"],
+                    day=rule["day"],
+                )
+                self.storage.update_recurring(int(rule["ledger_id"]), int(rule["id"]), next_run_at=iso_utc(next_local))
+                continue
+            if rule.get("end_date") and local_run_at.date().isoformat() > rule["end_date"]:
+                self.storage.update_recurring(int(rule["ledger_id"]), int(rule["id"]), enabled=0)
+                continue
             key = f"recurring:{rule['id']}:{rule['next_run_at']}"
             ledger = self.storage.get_ledger(int(rule["ledger_id"]))
             category_name = "其他"

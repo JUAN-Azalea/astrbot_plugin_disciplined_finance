@@ -35,6 +35,10 @@ class LedgerService:
         category_id, created_category = self.storage.category(
             int(ledger["id"]), category, "income" if flow_type == "income" else "expense", "ai" if source == "ai" else "user"
         )
+        category_row = next(
+            (item for item in self.storage.list_categories(int(ledger["id"]), include_archived=True) if int(item["id"]) == category_id),
+            None,
+        )
         spendable = self.storage.bucket(int(ledger["id"]))
         if flow_type == "income" or flow_type == "opening":
             source_bucket, target_bucket = None, spendable
@@ -53,7 +57,7 @@ class LedgerService:
             idempotency_key=idempotency_key,
             message_key=message_key,
         )
-        row["category_name"] = category.strip()
+        row["category_name"] = category_row["name"] if category_row else category.strip()
         row["created_category"] = created_category
         row["created"] = created
         row["balance_minor"] = self.storage.balance(int(ledger["id"]))
@@ -72,9 +76,13 @@ class LedgerService:
         ledger = self.ledger(platform, user_id)
         return self.storage.list_transactions(int(ledger["id"]), **filters)
 
-    def prepare_reversal(self, platform: str, user_id: str, transaction_id: int) -> dict[str, Any]:
+    def prepare_reversal(self, platform: str, user_id: str, transaction_id: int = 0, text: str = "") -> dict[str, Any]:
         ledger = self.ledger(platform, user_id)
-        row = self.storage.transaction_by_id(int(ledger["id"]), int(transaction_id))
+        row = (
+            self.storage.transaction_by_id(int(ledger["id"]), int(transaction_id))
+            if transaction_id
+            else self.storage.find_reversal_candidate(int(ledger["id"]), text)
+        )
         if self.storage.reversal_for(int(ledger["id"]), int(transaction_id)):
             raise FinanceError("这笔流水已经撤销过。")
         if row["reversal_of"]:

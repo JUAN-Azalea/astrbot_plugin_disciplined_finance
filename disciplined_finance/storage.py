@@ -7,6 +7,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,28 @@ DEFAULT_CATEGORIES = (
     ("退款", "income"),
     ("其他", "both"),
 )
+
+CATEGORY_ALIASES = {
+    "吃饭": "餐饮",
+    "吃东西": "餐饮",
+    "饭钱": "餐饮",
+    "咖啡": "餐饮",
+    "打车": "交通",
+    "公交": "交通",
+    "地铁": "交通",
+    "房租": "住房",
+    "日用品": "购物",
+    "网购": "购物",
+    "药品": "医疗",
+    "看病": "医疗",
+    "学费": "教育",
+    "游戏": "娱乐",
+    "话费": "通讯",
+    "会员": "订阅",
+    "工资": "工资",
+    "奖金": "奖金",
+    "退货": "退款",
+}
 
 
 class Storage:
@@ -119,17 +142,24 @@ class Storage:
 
     def update_ledger_settings(self, ledger_id: int, *, currency: str | None = None, timezone_name: str | None = None) -> None:
         ledger = self.get_ledger(ledger_id)
-        if currency and currency != ledger["currency"]:
-            count = self.connection.execute(
-                "SELECT COUNT(*) FROM transactions WHERE ledger_id=?", (ledger_id,)
-            ).fetchone()[0]
-            if count:
-                raise FinanceError("已有流水后不能切换币种。")
+        if currency:
+            currency = currency.strip().upper()
+            if len(currency) != 3 or not currency.isalpha():
+                raise FinanceError("币种必须是 3 位字母代码，例如 CNY。")
+            if currency != ledger["currency"]:
+                count = self.connection.execute(
+                    "SELECT COUNT(*) FROM transactions WHERE ledger_id=?", (ledger_id,)
+                ).fetchone()[0]
+                if count:
+                    raise FinanceError("已有流水后不能切换币种。")
         fields, values = [], []
         if currency:
             fields.append("currency=?")
             values.append(currency.upper())
         if timezone_name:
+            from .domain import tzinfo
+
+            tzinfo(timezone_name)
             fields.append("timezone=?")
             values.append(timezone_name)
         if fields:
@@ -159,6 +189,9 @@ class Storage:
         create: bool = True,
     ) -> tuple[int, bool]:
         normalized = normalize_text(name)
+        alias_name = CATEGORY_ALIASES.get(normalized)
+        if alias_name:
+            normalized = normalize_text(alias_name)
         row = self._row(
             self.connection.execute(
                 """SELECT id,name,archived FROM categories
@@ -170,15 +203,37 @@ class Storage:
             if row["archived"]:
                 raise FinanceError(f"分类“{row['name']}”已归档。")
             return int(row["id"]), False
+        candidates = self._rows(
+            self.connection.execute(
+                "SELECT id,name,normalized_name,archived FROM categories WHERE ledger_id=? AND archived=0 AND merged_into IS NULL",
+                (ledger_id,),
+            )
+        )
+        closest = max(
+            candidates,
+            key=lambda item: SequenceMatcher(None, normalized, item["normalized_name"]).ratio(),
+            default=None,
+        )
+        if closest and SequenceMatcher(None, normalized, closest["normalized_name"]).ratio() >= 0.88:
+            return int(closest["id"]), False
         if not create:
             raise FinanceError(f"分类不存在：{name}")
         now = iso_utc(utc_now())
         with self.transaction() as db:
-            db.execute(
-                """INSERT INTO categories(ledger_id,name,normalized_name,direction,source,created_at)
-                   VALUES(?,?,?,?,?,?)""",
-                (ledger_id, name.strip(), normalized, direction, source, now),
-            )
+            try:
+                db.execute(
+                    """INSERT INTO categories(ledger_id,name,normalized_name,direction,source,created_at)
+                       VALUES(?,?,?,?,?,?)""",
+                    (ledger_id, name.strip(), normalized, direction, source, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                existing = db.execute(
+                    "SELECT id FROM categories WHERE ledger_id=? AND normalized_name=?",
+                    (ledger_id, normalized),
+                ).fetchone()
+                if existing:
+                    return int(existing[0]), False
+                raise FinanceError("无法创建分类。") from exc
             return int(db.execute("SELECT last_insert_rowid()").fetchone()[0]), True
 
     def list_categories(self, ledger_id: int, include_archived: bool = False) -> list[dict[str, Any]]:
@@ -297,6 +352,26 @@ class Storage:
             raise FinanceError("流水不存在。")
         return row
 
+    def find_reversal_candidate(self, ledger_id: int, text: str = "") -> dict[str, Any]:
+        rows = self.list_transactions(ledger_id, text=text or None, limit=50)
+        rows = [
+            row for row in rows
+            if row["flow_type"] in {"income", "expense", "opening", "adjustment"}
+            and not self.reversal_for(ledger_id, int(row["id"]))
+        ]
+        if not rows and text:
+            rows = self.list_transactions(ledger_id, limit=50)
+            rows = [
+                row for row in rows
+                if row["flow_type"] in {"income", "expense", "opening", "adjustment"}
+                and not self.reversal_for(ledger_id, int(row["id"]))
+            ]
+        if not rows:
+            raise FinanceError("找不到可撤销的流水。")
+        if len(rows) > 1 and text and not any(word in text for word in ("刚才", "最近", "上一笔", "那笔")):
+            raise FinanceError("匹配到多笔流水，请提供流水 ID 或更具体的备注。")
+        return rows[0]
+
     def reversal_for(self, ledger_id: int, transaction_id: int) -> dict[str, Any] | None:
         return self._row(
             self.connection.execute(
@@ -314,6 +389,9 @@ class Storage:
         category_id: int | None = None,
         flow_type: str | None = None,
         text: str | None = None,
+        transaction_id: int | None = None,
+        min_amount_minor: int | None = None,
+        max_amount_minor: int | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         clauses = ["t.ledger_id=?"]
@@ -330,6 +408,15 @@ class Storage:
         if flow_type:
             clauses.append("t.flow_type=?")
             params.append(flow_type)
+        if transaction_id:
+            clauses.append("t.id=?")
+            params.append(int(transaction_id))
+        if min_amount_minor is not None:
+            clauses.append("t.amount_minor>=?")
+            params.append(int(min_amount_minor))
+        if max_amount_minor is not None:
+            clauses.append("t.amount_minor<=?")
+            params.append(int(max_amount_minor))
         if text:
             escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             clauses.append("(t.note LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\')")
@@ -354,6 +441,18 @@ class Storage:
         outgoing = self.connection.execute(
             "SELECT COALESCE(SUM(amount_minor),0) FROM transactions WHERE ledger_id=? AND source_bucket_id=?",
             (ledger_id, spendable),
+        ).fetchone()[0]
+        return int(incoming) - int(outgoing)
+
+    def balance_at(self, ledger_id: int, before_at: str) -> int:
+        spendable = self.bucket(ledger_id)
+        incoming = self.connection.execute(
+            "SELECT COALESCE(SUM(amount_minor),0) FROM transactions WHERE ledger_id=? AND target_bucket_id=? AND occurred_at<?",
+            (ledger_id, spendable, before_at),
+        ).fetchone()[0]
+        outgoing = self.connection.execute(
+            "SELECT COALESCE(SUM(amount_minor),0) FROM transactions WHERE ledger_id=? AND source_bucket_id=? AND occurred_at<?",
+            (ledger_id, spendable, before_at),
         ).fetchone()[0]
         return int(incoming) - int(outgoing)
 
@@ -416,10 +515,13 @@ class Storage:
         assignments = ", ".join(f"{key}=?" for key in fields)
         values = list(fields.values()) + [iso_utc(utc_now()), goal_id, ledger_id]
         with self.transaction() as db:
-            db.execute(
-                f"UPDATE savings_goals SET {assignments}, updated_at=? WHERE id=? AND ledger_id=?",
-                values,
-            )
+            try:
+                db.execute(
+                    f"UPDATE savings_goals SET {assignments}, updated_at=? WHERE id=? AND ledger_id=?",
+                    values,
+                )
+            except sqlite3.IntegrityError as exc:
+                raise FinanceError("已经存在同名攒钱目标。") from exc
             row = self._row(db.execute("SELECT * FROM savings_goals WHERE id=? AND ledger_id=?", (goal_id, ledger_id)))
             if not row:
                 raise FinanceError("攒钱目标不存在。")
@@ -459,7 +561,10 @@ class Storage:
             return self._row(db.execute("SELECT * FROM recurring_rules WHERE id=last_insert_rowid()")) or {}
 
     def update_recurring(self, ledger_id: int, rule_id: int, **fields: Any) -> dict[str, Any]:
-        allowed = {"amount_minor", "category_id", "note", "time_local", "next_run_at", "enabled", "end_date"}
+        allowed = {
+            "amount_minor", "category_id", "note", "frequency", "weekday", "day_of_month",
+            "month", "day", "time_local", "timezone", "start_date", "next_run_at", "enabled", "end_date",
+        }
         fields = {key: value for key, value in fields.items() if key in allowed and value is not None}
         fields["updated_at"] = iso_utc(utc_now())
         with self.transaction() as db:

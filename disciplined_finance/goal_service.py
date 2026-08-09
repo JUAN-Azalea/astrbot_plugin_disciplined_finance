@@ -22,13 +22,14 @@ class GoalService:
                 date.fromisoformat(deadline)
             except ValueError as exc:
                 raise FinanceError("截止日期必须是 YYYY-MM-DD。") from exc
-        return self.storage.create_goal(ledger_id, name, parse_amount(target_amount), deadline, int(priority))
+        precision = int(self.storage.get_ledger(ledger_id)["currency_precision"])
+        return self.storage.create_goal(ledger_id, name, parse_amount(target_amount, precision), deadline, int(priority))
 
     def edit(self, ledger_id: int, goal_id: int, **fields: Any) -> dict[str, Any]:
         if "target_amount" in fields:
-            fields["target_amount_minor"] = parse_amount(fields.pop("target_amount"))
+            precision = int(self.storage.get_ledger(ledger_id)["currency_precision"])
+            fields["target_amount_minor"] = parse_amount(fields.pop("target_amount"), precision)
         return self.storage.update_goal(ledger_id, goal_id, **fields)
 
     def archive(self, ledger_id: int, goal_id: int) -> dict[str, Any]:
         return self.storage.update_goal(ledger_id, goal_id, archived=1)
-

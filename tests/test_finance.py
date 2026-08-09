@@ -82,6 +82,23 @@ class FinanceCoreTests(unittest.TestCase):
         )
         self.assertEqual(yearly.date().isoformat(), "2027-02-28")
 
+    def test_pending_confirmation_lifecycle(self):
+        ledger_id = int(self.ledger.ledger(self.platform, self.user)["id"])
+        token = self.storage.pending(ledger_id, "demo", {"value": 1})
+        action_type, payload = self.storage.consume_pending(ledger_id, token)
+        self.assertEqual((action_type, payload), ("demo", {"value": 1}))
+        with self.assertRaises(FinanceError):
+            self.storage.consume_pending(ledger_id, token)
+
+        cancelled = self.storage.pending(ledger_id, "cancel", {})
+        self.storage.cancel_pending(ledger_id, cancelled)
+        with self.assertRaises(FinanceError):
+            self.storage.consume_pending(ledger_id, cancelled)
+
+        expired = self.storage.pending(ledger_id, "expired", {}, ttl_minutes=0)
+        with self.assertRaises(FinanceError):
+            self.storage.consume_pending(ledger_id, expired)
+
 
 if __name__ == "__main__":
     unittest.main()
