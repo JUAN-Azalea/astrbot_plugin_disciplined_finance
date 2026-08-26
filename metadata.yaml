@@ -4,7 +4,7 @@ short_desc: 私聊记账、固定收支、攒钱目标与定时报告
 desc: 仅允许私聊使用的个人账本插件，支持收入支出、撤销、固定收支、攒钱目标、报告和自然语言工具。
 version: 0.1.0
 author: LiuJuan
-repo: https://github.com/LiuJuan/astrbot_plugin_disciplined_finance
+repo: https://github.com/zhuoxuanliu53-svg/astrbot_plugin_disciplined_finance
 astrbot_version: ">=4.17,<5"
 support_platforms:
   - aiocqhttp
