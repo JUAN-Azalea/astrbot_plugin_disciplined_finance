@@ -6,7 +6,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -585,45 +585,179 @@ class Storage:
             )
         )
 
-    def pending(self, ledger_id: int, action_type: str, payload: dict[str, Any], ttl_minutes: int = 10) -> str:
-        token = secrets.token_urlsafe(8).replace("-", "").replace("_", "").upper()[:10]
+    def pending(
+        self,
+        ledger_id: int,
+        action_type: str,
+        payload: dict[str, Any],
+        ttl_minutes: int = 10,
+        *,
+        session_origin: str = "",
+        summary: str = "",
+        request_key: str | None = None,
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        """Create a session-bound pending action without exposing its internal key."""
+        if status not in {"pending", "awaiting_input"}:
+            raise FinanceError("不支持的待确认状态。")
         now = utc_now()
+        expires_at = iso_utc(now + timedelta(minutes=max(1, int(ttl_minutes))))
+        created_at = iso_utc(now)
+        encoded_payload = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         with self.transaction() as db:
+            if request_key and session_origin:
+                existing = self._row(
+                    db.execute(
+                        """SELECT * FROM pending_actions
+                           WHERE session_origin=? AND request_key=? AND status IN ('pending','awaiting_input')
+                           ORDER BY id DESC LIMIT 1""",
+                        (session_origin, request_key),
+                    )
+                )
+                if existing:
+                    return existing
             db.execute(
                 """INSERT INTO pending_actions
-                   (ledger_id,token,action_type,payload_json,expires_at,created_at)
-                   VALUES(?,?,?,?,?,?)""",
+                   (ledger_id,token,action_type,payload_json,expires_at,status,created_at,
+                    session_origin,request_key,summary,payload_version,revision,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,1,0,?)""",
                 (
-                    ledger_id, token, action_type, json.dumps(payload, ensure_ascii=False),
-                    iso_utc(now + timedelta(minutes=ttl_minutes)), iso_utc(now),
+                    ledger_id,
+                    secrets.token_urlsafe(16),
+                    action_type,
+                    encoded_payload,
+                    expires_at,
+                    status,
+                    created_at,
+                    session_origin or None,
+                    request_key,
+                    summary,
+                    created_at,
                 ),
             )
-        return token
+            return self._row(db.execute("SELECT * FROM pending_actions WHERE id=last_insert_rowid()")) or {}
 
-    def consume_pending(self, ledger_id: int, token: str, status: str = "confirmed") -> tuple[str, dict[str, Any]]:
-        row = self._row(
-            self.connection.execute(
-                "SELECT * FROM pending_actions WHERE ledger_id=? AND token=?",
-                (ledger_id, token.strip().upper()),
-            )
+    def _expire_pending(self, db: sqlite3.Connection, *, ledger_id: int, session_origin: str) -> None:
+        now = iso_utc(utc_now())
+        db.execute(
+            """UPDATE pending_actions SET status='expired', updated_at=?
+               WHERE ledger_id=? AND session_origin=? AND status IN ('pending','awaiting_input') AND expires_at<?""",
+            (now, ledger_id, session_origin, now),
         )
-        if not row:
-            raise FinanceError("确认令牌不存在。")
-        if row["status"] != "pending":
-            raise FinanceError("这个确认令牌已经使用或取消。")
-        if datetime.fromisoformat(row["expires_at"]) < utc_now():
-            with self.transaction() as db:
-                db.execute("UPDATE pending_actions SET status='expired' WHERE id=?", (row["id"],))
-            raise FinanceError("确认令牌已过期。")
+
+    def list_pending(self, ledger_id: int, session_origin: str) -> list[dict[str, Any]]:
+        with self.transaction() as db:
+            self._expire_pending(db, ledger_id=ledger_id, session_origin=session_origin)
+            return self._rows(
+                db.execute(
+                    """SELECT * FROM pending_actions
+                       WHERE ledger_id=? AND session_origin=? AND status IN ('pending','awaiting_input')
+                       ORDER BY id DESC""",
+                    (ledger_id, session_origin),
+                )
+            )
+
+    def get_pending(self, pending_id: int, ledger_id: int, session_origin: str) -> dict[str, Any]:
+        with self.transaction() as db:
+            self._expire_pending(db, ledger_id=ledger_id, session_origin=session_origin)
+            row = self._row(
+                db.execute(
+                    """SELECT * FROM pending_actions
+                       WHERE id=? AND ledger_id=? AND session_origin=?""",
+                    (pending_id, ledger_id, session_origin),
+                )
+            )
+            if not row:
+                raise FinanceError("待确认操作不存在。")
+            return row
+
+    def claim_pending(self, pending_id: int, ledger_id: int, session_origin: str) -> dict[str, Any]:
+        now = iso_utc(utc_now())
+        with self.transaction() as db:
+            self._expire_pending(db, ledger_id=ledger_id, session_origin=session_origin)
+            updated = db.execute(
+                """UPDATE pending_actions SET status='executing', consumed_at=?, updated_at=?
+                   WHERE id=? AND ledger_id=? AND session_origin=? AND status='pending' AND expires_at>=?""",
+                (now, now, pending_id, ledger_id, session_origin, now),
+            ).rowcount
+            if updated != 1:
+                row = self._row(
+                    db.execute(
+                        """SELECT * FROM pending_actions
+                           WHERE id=? AND ledger_id=? AND session_origin=?""",
+                        (pending_id, ledger_id, session_origin),
+                    )
+                )
+                if row and row.get("status") == "confirmed" and row.get("result_text"):
+                    return row
+                if row and row.get("status") == "expired":
+                    raise FinanceError("待确认操作已过期。")
+                raise FinanceError("待确认操作已经处理或不存在。")
+            row = self._row(db.execute("SELECT * FROM pending_actions WHERE id=?", (pending_id,)))
+            assert row is not None
+            return row
+
+    def complete_pending(self, pending_id: int, result_text: str) -> None:
+        now = iso_utc(utc_now())
         with self.transaction() as db:
             db.execute(
-                "UPDATE pending_actions SET status=?,consumed_at=? WHERE id=?",
-                (status, iso_utc(utc_now()), row["id"]),
+                """UPDATE pending_actions SET status='confirmed', result_text=?, error_text=NULL, updated_at=?
+                   WHERE id=? AND status='executing'""",
+                (result_text, now, pending_id),
             )
-        return row["action_type"], json.loads(row["payload_json"])
 
-    def cancel_pending(self, ledger_id: int, token: str) -> None:
-        self.consume_pending(ledger_id, token, "cancelled")
+    def fail_pending(self, pending_id: int, error_text: str) -> None:
+        now = iso_utc(utc_now())
+        with self.transaction() as db:
+            db.execute(
+                """UPDATE pending_actions SET status='pending', error_text=?, updated_at=?
+                   WHERE id=? AND status='executing'""",
+                (error_text, now, pending_id),
+            )
+
+    def cancel_pending_by_id(self, pending_id: int, ledger_id: int, session_origin: str) -> None:
+        now = iso_utc(utc_now())
+        with self.transaction() as db:
+            self._expire_pending(db, ledger_id=ledger_id, session_origin=session_origin)
+            updated = db.execute(
+                """UPDATE pending_actions SET status='cancelled', consumed_at=?, updated_at=?
+                   WHERE id=? AND ledger_id=? AND session_origin=? AND status IN ('pending','awaiting_input')""",
+                (now, now, pending_id, ledger_id, session_origin),
+            ).rowcount
+            if updated != 1:
+                raise FinanceError("待确认操作已经处理、过期或不存在。")
+
+    def update_pending(
+        self,
+        pending_id: int,
+        ledger_id: int,
+        session_origin: str,
+        payload: dict[str, Any],
+        summary: str,
+        status: str | None = None,
+    ) -> dict[str, Any]:
+        now = iso_utc(utc_now())
+        with self.transaction() as db:
+            self._expire_pending(db, ledger_id=ledger_id, session_origin=session_origin)
+            row = self._row(
+                db.execute(
+                    """SELECT * FROM pending_actions
+                       WHERE id=? AND ledger_id=? AND session_origin=? AND status IN ('pending','awaiting_input')""",
+                    (pending_id, ledger_id, session_origin),
+                )
+            )
+            if not row:
+                raise FinanceError("待确认操作已经处理、过期或不存在。")
+            new_status = status or row["status"]
+            if new_status not in {"pending", "awaiting_input"}:
+                raise FinanceError("不支持的待确认状态。")
+            db.execute(
+                """UPDATE pending_actions
+                   SET payload_json=?, summary=?, status=?, revision=revision+1, error_text=NULL, updated_at=?
+                   WHERE id=? AND status IN ('pending','awaiting_input')""",
+                (json.dumps(payload, ensure_ascii=False, sort_keys=True), summary, new_status, now, pending_id),
+            )
+            return self._row(db.execute("SELECT * FROM pending_actions WHERE id=?", (pending_id,))) or {}
 
     def list_due_reports(self, now_at: str) -> list[dict[str, Any]]:
         return self._rows(

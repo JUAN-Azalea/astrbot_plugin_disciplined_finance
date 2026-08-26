@@ -27,6 +27,7 @@ class LedgerService:
         source: str = "command",
         idempotency_key: str | None = None,
         message_key: str | None = None,
+        recurring_rule_id: int | None = None,
     ) -> dict[str, Any]:
         ledger = self.ledger(platform, user_id)
         amount_minor = parse_amount(amount, int(ledger["currency_precision"]))
@@ -56,6 +57,7 @@ class LedgerService:
             source=source,
             idempotency_key=idempotency_key,
             message_key=message_key,
+            recurring_rule_id=recurring_rule_id,
         )
         row["category_name"] = category_row["name"] if category_row else category.strip()
         row["created_category"] = created_category

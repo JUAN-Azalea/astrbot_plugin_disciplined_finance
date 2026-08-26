@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 import shlex
 from datetime import date
 from pathlib import Path
@@ -13,25 +14,47 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star, register
-
-from .disciplined_finance.category_service import CategoryService
-from .disciplined_finance.domain import (
-    DEFAULT_TIMEZONE,
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.category_service import (
+    CategoryService,
+)
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.domain import (
     FinanceError,
     format_amount,
     iso_utc,
     next_recurring_datetime,
+    normalize_integral,
     parse_amount,
     parse_time,
     tzinfo,
     utc_now,
 )
-from .disciplined_finance.goal_service import GoalService
-from .disciplined_finance.ledger_service import LedgerService
-from .disciplined_finance.recurring_service import RecurringService
-from .disciplined_finance.report_service import ReportService, _period_bounds
-from .disciplined_finance.scheduler import FinanceScheduler
-from .disciplined_finance.storage import Storage
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.goal_service import (
+    GoalService,
+)
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.ledger_service import (
+    LedgerService,
+)
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.recurring_service import (
+    RecurringService,
+)
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.reply_spec import (
+    ACTION_LABELS,
+    awaiting_reply,
+    envelope,
+    missing_fields,
+    pending_reply,
+    query_prefix,
+)
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.report_service import (
+    ReportService,
+    _period_bounds,
+)
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.scheduler import (
+    FinanceScheduler,
+)
+from data.plugins.astrbot_plugin_disciplined_finance.disciplined_finance.storage import (
+    Storage,
+)
 
 PLUGIN_NAME = "astrbot_plugin_disciplined_finance"
 
@@ -58,7 +81,7 @@ class DisciplinedFinancePlugin(Star):
         self.ai_batch_size = 20
         self.chart_enabled = True
         self.query_limit = 200
-        self.confirmation_ttl_minutes = 10
+        self.pending_action_ttl_minutes = 10
 
     async def initialize(self):
         from astrbot.core.utils.astrbot_path import get_astrbot_data_path
@@ -69,7 +92,10 @@ class DisciplinedFinancePlugin(Star):
         self.ai_batch_size = max(1, min(int(config.get("ai_batch_size", 20)), 100))
         self.chart_enabled = bool(config.get("chart_enabled", True))
         self.query_limit = max(20, min(int(config.get("query_limit", 200)), 2000))
-        self.confirmation_ttl_minutes = max(1, int(config.get("confirmation_ttl_minutes", 10)))
+        ttl_value = config.get("pending_action_ttl_minutes", config.get("confirmation_ttl_minutes", 10))
+        self.pending_action_ttl_minutes = int(
+            normalize_integral(ttl_value, name="待确认有效期", minimum=1) or 10
+        )
         data_dir = Path(get_astrbot_data_path()) / "plugin_data" / PLUGIN_NAME
         self.storage = Storage(data_dir / "ledger.sqlite3")
         self.ledger_service = LedgerService(self.storage)
@@ -152,14 +178,14 @@ class DisciplinedFinancePlugin(Star):
             raise FinanceError(self._private_error())
 
     @staticmethod
-    def _fields(tokens: list[str]) -> dict[str, str]:
+    def _fields(parts: list[str]) -> dict[str, str]:
         fields: dict[str, str] = {}
-        for token in tokens:
-            token = token.replace("＝", "=").replace("：", ":")
-            if "=" in token:
-                key, value = token.split("=", 1)
-            elif ":" in token:
-                key, value = token.split(":", 1)
+        for part in parts:
+            part = part.replace("＝", "=").replace("：", ":")
+            if "=" in part:
+                key, value = part.split("=", 1)
+            elif ":" in part:
+                key, value = part.split(":", 1)
             else:
                 continue
             key, value = key.strip().lower(), value.strip()
@@ -172,6 +198,277 @@ class DisciplinedFinancePlugin(Star):
         _storage, ledger_service, *_ = self._services()
         platform, sender = self._identity(event)
         return int(ledger_service.ledger(platform, sender)["id"])
+
+    def _session_origin(self, event: AstrMessageEvent) -> str:
+        origin = getattr(event, "unified_msg_origin", None)
+        if origin:
+            return str(origin)
+        platform, sender = self._identity(event)
+        return f"{platform}:{sender}"
+
+    @staticmethod
+    def _integral(
+        value: object,
+        name: str,
+        *,
+        minimum: int | None = None,
+        maximum: int | None = None,
+        optional: bool = False,
+        sentinel: int | None = None,
+    ) -> int | None:
+        return normalize_integral(
+            value,
+            name=name,
+            minimum=minimum,
+            maximum=maximum,
+            optional=optional,
+            sentinel=sentinel,
+        )
+
+    def _pending_summary(self, action_type: str, payload: dict[str, Any]) -> str:
+        details: list[str] = []
+        for key in ("transaction_id", "goal_id", "rule_id", "category_id"):
+            if payload.get(key) not in (None, ""):
+                details.append(f"{key}={payload[key]}")
+        for key, label in (("direction", "方向"), ("action", "动作"), ("amount", "金额"), ("target_amount", "目标金额"), ("name", "名称"), ("flow_type", "类型"), ("frequency", "频率"), ("time_local", "时间"), ("weekday", "星期"), ("day_of_month", "每月日期"), ("month", "月份"), ("day", "日期"), ("currency", "币种"), ("timezone", "时区")):
+            if payload.get(key) not in (None, ""):
+                details.append(f"{label}={payload[key]}")
+        changed_fields = payload.get("fields")
+        if isinstance(changed_fields, dict):
+            rendered = "，".join(
+                f"{key}={value}"
+                for key, value in changed_fields.items()
+                if value not in (None, "")
+            )
+            if rendered:
+                details.append(f"变更={rendered}")
+        summary = ACTION_LABELS.get(action_type, action_type)
+        return summary + ("（" + "，".join(details) + "）" if details else "")
+
+    def _pending_reply(self, action_type: str, payload: dict[str, Any]) -> str:
+        return pending_reply(action_type, self._pending_summary(action_type, payload))
+
+    def _awaiting_reply(self, action_type: str, payload: dict[str, Any]) -> str:
+        return envelope(
+            "待补充参数",
+            [("操作", ACTION_LABELS.get(action_type, action_type)), ("说明", "参数未齐全，请继续补充")],
+            "AWAITING_INPUT",
+        ) + "\n缺失：" + "、".join(missing_fields(action_type, payload))
+
+    def _ensure_awaiting(
+        self,
+        event: AstrMessageEvent,
+        action_type: str,
+        payload: dict[str, Any],
+        *,
+        request_key: str | None = None,
+    ) -> str | None:
+        """Suspend as awaiting_input when required fields are missing; None if complete."""
+        if not missing_fields(action_type, payload):
+            return None
+        storage, *_ = self._services()
+        storage.pending(
+            self._ledger_id(event),
+            action_type,
+            payload,
+            self.pending_action_ttl_minutes,
+            session_origin=self._session_origin(event),
+            summary=f"待补充参数：{self._pending_summary(action_type, payload)}",
+            request_key=request_key,
+            status="awaiting_input",
+        )
+        return awaiting_reply(action_type, payload)
+
+    def _rejected(self, action_label: str, reason: str) -> str:
+        return envelope("操作失败", [("操作", action_label), ("原因", reason)], "REJECTED")
+
+    def _error_reply(self) -> str:
+        return envelope("操作失败", [("原因", "内部错误，请稍后重试；详细信息已记录到日志。")], "ERROR")
+
+    def _create_pending(
+        self,
+        event: AstrMessageEvent,
+        action_type: str,
+        payload: dict[str, Any],
+        *,
+        summary: str = "",
+        request_key: str | None = None,
+    ) -> dict[str, Any]:
+        storage, *_ = self._services()
+        return storage.pending(
+            self._ledger_id(event),
+            action_type,
+            payload,
+            self.pending_action_ttl_minutes,
+            session_origin=self._session_origin(event),
+            summary=summary or self._pending_summary(action_type, payload),
+            request_key=request_key,
+        )
+
+    def _pending_list_text(self, rows: list[dict[str, Any]]) -> str:
+        return "\n".join(
+            f"{index}. {row.get('summary') or self._pending_summary(row['action_type'], json.loads(row['payload_json']))}"
+            for index, row in enumerate(rows, 1)
+        )
+
+    def _resolve_pending(
+        self,
+        event: AstrMessageEvent,
+        target: object = None,
+        *,
+        include_confirmed: bool = False,
+    ) -> dict[str, Any]:
+        storage, *_ = self._services()
+        ledger_id = self._ledger_id(event)
+        session_origin = self._session_origin(event)
+        rows = storage.list_pending(ledger_id, session_origin)
+        confirmed_only = False
+        if not rows and include_confirmed:
+            rows = [
+                {key: row[key] for key in row}
+                for row in storage.connection.execute(
+                    """SELECT * FROM pending_actions
+                       WHERE ledger_id=? AND session_origin=? AND status='confirmed' AND result_text IS NOT NULL
+                       ORDER BY id DESC LIMIT 20""",
+                    (ledger_id, session_origin),
+                ).fetchall()
+            ]
+            confirmed_only = True
+        if not rows:
+            raise FinanceError("当前会话没有待确认操作。")
+        if target is None or (isinstance(target, str) and not target.strip()):
+            if len(rows) == 1 or confirmed_only:
+                return rows[0]
+            raise FinanceError("当前会话有多项待确认操作，请发送序号或动作关键词选择：\n" + self._pending_list_text(rows))
+        text = str(target).strip()
+        try:
+            index = self._integral(text, "选择序号", minimum=1, maximum=len(rows))
+        except FinanceError:
+            index = None
+        if index is not None:
+            return rows[index - 1]
+        matches = [
+            row
+            for row in rows
+            if row["action_type"].casefold() == text.casefold()
+            or text.casefold() in str(row.get("summary", "")).casefold()
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise FinanceError("动作关键词匹配到多项操作，请改用序号：\n" + self._pending_list_text(matches))
+        raise FinanceError("没有匹配的待确认操作，请发送序号或动作关键词。\n" + self._pending_list_text(rows))
+
+    @staticmethod
+    def _looks_like_legacy_reference(value: object) -> bool:
+        text = str(value or "").strip()
+        if not text or text.casefold() in {
+            "reversal", "settings_change", "report_subscription", "category_change",
+            "goal_create", "goal_transfer", "goal_change", "recurring_create", "recurring_change",
+        }:
+            return False
+        if len(text) < 12 or len(text) > 64:
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9_-]+", text)) and not text.isdigit()
+
+    def _pending_reply(self, action_type: str, payload: dict[str, Any]) -> str:
+        return f"待确认：{self._pending_summary(action_type, payload)}。回复确认/取消/修改。"
+
+    @staticmethod
+    def _validate_date(value: object, name: str = "日期") -> str | None:
+        if value in (None, ""):
+            return None
+        text = str(value).strip()
+        try:
+            date.fromisoformat(text)
+        except ValueError as exc:
+            raise FinanceError(f"{name}必须是 YYYY-MM-DD。") from exc
+        return text
+
+    def _validate_recurring_payload(self, ledger_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        storage, *_ = self._services()
+        ledger = storage.get_ledger(ledger_id)
+        result = dict(payload)
+        frequency = str(result.get("frequency", "")).lower()
+        if frequency not in {"daily", "weekly", "monthly", "yearly"}:
+            raise FinanceError("frequency 必须是 daily、weekly、monthly 或 yearly。")
+        result["frequency"] = frequency
+        if result.get("flow_type") not in {"income", "expense"}:
+            raise FinanceError("固定收支方向必须是 income 或 expense。")
+        parse_amount(str(result.get("amount", "")), int(ledger["currency_precision"]))
+        if result.get("category_id") not in (None, ""):
+            result["category_id"] = self._integral(result.get("category_id"), "category_id", minimum=1)
+        else:
+            result["category"] = str(result.get("category") or "其他")
+        result["time_local"] = str(result.get("time_local") or "22:00")
+        parse_time(result["time_local"])
+        for key, minimum, maximum in (
+            ("weekday", 0, 6),
+            ("day_of_month", 1, 31),
+            ("month", 1, 12),
+            ("day", 1, 31),
+        ):
+            result[key] = self._integral(
+                result.get(key), key, minimum=minimum, maximum=maximum, optional=True
+            )
+        if frequency == "weekly" and result["weekday"] is None:
+            raise FinanceError("每周固定收支必须提供 weekday。")
+        if frequency == "monthly" and result["day_of_month"] is None:
+            raise FinanceError("每月固定收支必须提供 day_of_month。")
+        if frequency == "yearly" and (result["month"] is None or result["day"] is None):
+            raise FinanceError("每年固定收支必须同时提供 month 和 day。")
+        result["timezone_name"] = str(result.get("timezone_name") or ledger["timezone"])
+        tzinfo(result["timezone_name"])
+        result["start_date"] = self._validate_date(result.get("start_date"), "开始日期")
+        result["end_date"] = self._validate_date(result.get("end_date"), "结束日期")
+        return result
+
+    def _report_subscription_payload(
+        self,
+        event: AstrMessageEvent,
+        frequency: str,
+        action: str,
+        time_local: object = "",
+        weekday: object = "",
+    ) -> dict[str, Any]:
+        if frequency not in {"day", "week", "month"}:
+            raise FinanceError("报告频率必须是 day、week 或 month。")
+        if action not in {"subscribe", "update", "unsubscribe"}:
+            raise FinanceError("报告动作必须是 subscribe、update 或 unsubscribe。")
+        storage, *_ = self._services()
+        ledger_id = self._ledger_id(event)
+        existing_row = storage.connection.execute(
+            "SELECT * FROM report_subscriptions WHERE ledger_id=? AND frequency=?",
+            (ledger_id, frequency),
+        ).fetchone()
+        existing = (
+            {key: existing_row[key] for key in existing_row}
+            if existing_row
+            else None
+        )
+        if action == "update" and (not existing or not existing.get("enabled")):
+            raise FinanceError("该频率尚未订阅，不能修改；请先订阅。")
+        if action == "unsubscribe":
+            return {
+                "frequency": frequency,
+                "action": action,
+                "time_local": str(existing.get("time_local") if existing else "22:00"),
+                "weekday": existing.get("weekday") if existing else 6,
+                "unified_msg_origin": self._session_origin(event),
+            }
+        effective_time = str(time_local or (existing.get("time_local") if action == "update" and existing else "22:00"))
+        parse_time(effective_time)
+        raw_weekday = weekday
+        if raw_weekday in (None, ""):
+            raw_weekday = existing.get("weekday") if action == "update" and existing else 6
+        normalized_weekday = self._integral(raw_weekday, "weekday", minimum=0, maximum=6)
+        return {
+            "frequency": frequency,
+            "action": action,
+            "time_local": effective_time,
+            "weekday": normalized_weekday,
+            "unified_msg_origin": self._session_origin(event),
+        }
 
     def _format(self, ledger_id: int, minor: int) -> str:
         storage, *_ = self._services()
@@ -264,7 +561,7 @@ class DisciplinedFinancePlugin(Star):
         analysis = await self._ai_report_analysis(report)
         if not analysis:
             report["ai_unavailable"] = True
-        text = self.report_service.render(report, analysis)
+        text = query_prefix(self.report_service.render(report, analysis))
         if not analysis:
             text += "\nAI 分析暂不可用，以上为确定性账本统计。"
         try:
@@ -286,10 +583,10 @@ class DisciplinedFinancePlugin(Star):
                 tokens = tokens[1:]
             reply = await self._command(event, tokens)
         except FinanceError as exc:
-            reply = f"操作未完成：{exc}"
+            reply = self._rejected("账本操作", str(exc))
         except Exception:  # noqa: BLE001
             logger.exception("Finance command failed")
-            reply = "操作失败，请稍后重试；详细信息已记录到日志。"
+            reply = self._error_reply()
         if isinstance(reply, tuple):
             text, chart = reply
             yield event.plain_result(text)
@@ -300,21 +597,23 @@ class DisciplinedFinancePlugin(Star):
 
     async def _command(self, event: AstrMessageEvent, tokens: list[str]) -> str | tuple[str, str | None]:
         if not tokens or tokens[0] in {"help", "帮助"}:
-            return (
+            return query_prefix(
                 "用法：/finance add income|expense 金额 category=分类 note=备注；"
                 "/finance balance；/finance list period=month；/finance undo 流水ID；"
                 "/finance goal list|add|deposit|withdraw|edit|archive；"
                 "/finance recurring list|add|edit|pause|resume|remove；"
-                "/finance category list|rename|merge|archive；/finance report now|subscribe|unsubscribe；"
-                "/finance settings currency|timezone；/finance confirm 令牌；/finance cancel 令牌；"
-                "/finance export csv|json"
+                "/finance category list|rename|merge|archive；/finance report now|subscribe|update|unsubscribe；"
+                "/finance settings currency|timezone；/finance pending；"
+                "/finance confirm [序号或动作关键词]；/finance cancel [序号或动作关键词]；"
+                "/finance modify [序号或动作关键词] field=value；/finance export csv|json。"
+                "生命周期回复采用【账本】结构化信封（含状态行）；参数缺失时先追问补全再确认。"
             )
         action = tokens[0].lower()
         storage, ledger_service, category_service, _goal_service, _recurring_service, report_service = self._services()
         platform, sender = self._identity(event)
         if action == "balance":
             result = ledger_service.balance(platform, sender)
-            return f"当前可花余额：{self._format(int(result['ledger']['id']), result['balance_minor'])}。"
+            return query_prefix(f"当前可花余额：{self._format(int(result['ledger']['id']), result['balance_minor'])}。")
         if action == "add":
             if len(tokens) < 3 or tokens[1].lower() not in {"income", "expense", "opening", "adjustment"}:
                 raise FinanceError("用法：/finance add income|expense|opening|adjustment 金额 category=分类 note=备注")
@@ -328,7 +627,7 @@ class DisciplinedFinancePlugin(Star):
                     {"action": "record", "flow_type": tokens[1].lower(), "amount": tokens[2], "fields": fields},
                 ),
             )
-            return ledger_service.render_transaction(row)
+            return envelope("已入账", [("详情", ledger_service.render_transaction(row))], "CONFIRMED")
         if action == "list":
             fields = self._fields(tokens[1:])
             ledger = storage.get_ledger(self._ledger_id(event))
@@ -344,74 +643,101 @@ class DisciplinedFinancePlugin(Star):
                 end_at=fields.get("end_at"),
                 text=fields.get("text") or fields.get("note") or fields.get("category"),
                 flow_type=fields.get("flow_type"),
-                transaction_id=int(fields["id"]) if fields.get("id") else None,
+                transaction_id=self._integral(fields.get("id"), "流水ID", minimum=1, optional=True),
                 min_amount_minor=parse_amount(fields["min_amount"], precision) if fields.get("min_amount") else None,
                 max_amount_minor=parse_amount(fields["max_amount"], precision) if fields.get("max_amount") else None,
-                limit=int(fields.get("limit", 20)),
+                limit=int(self._integral(fields.get("limit", 20), "limit", minimum=1, maximum=200)),
             )
             if not rows:
-                return "没有找到流水。"
-            return "\n".join(
+                return query_prefix("没有找到流水。")
+            return query_prefix("\n".join(
                 f"#{row['id']} {row['occurred_at'][:16]} {row['flow_type']} {self._format(self._ledger_id(event), row['amount_minor'])} {row.get('category_name') or '其他'} {row['note']}"
                 for row in rows
-            )
+            ))
         if action == "undo":
             if len(tokens) < 2:
-                raise FinanceError("用法：/finance undo 流水ID")
-            row = ledger_service.prepare_reversal(platform, sender, int(tokens[1]))
-            token = storage.pending(self._ledger_id(event), "reversal", {"transaction_id": int(tokens[1])}, self.confirmation_ttl_minutes)
-            return f"请在 10 分钟内发送 /finance confirm {token} 确认撤销流水 #{row['id']}。"
+                awaiting = self._ensure_awaiting(
+                    event,
+                    "reversal",
+                    {"transaction_id": 0, "text": ""},
+                    request_key=self._message_idempotency_key(event, {"action": "reversal", "no_id": True}),
+                )
+                return awaiting or self._rejected("撤销流水", "请提供流水ID；缺失参数时应先追问。")
+            transaction_id = int(self._integral(tokens[1], "流水ID", minimum=1))
+            row = ledger_service.prepare_reversal(platform, sender, transaction_id)
+            self._create_pending(
+                event,
+                "reversal",
+                {"transaction_id": transaction_id},
+                summary=f"撤销流水 #{row['id']}（{row['flow_type']}，{self._format(self._ledger_id(event), int(row['amount_minor']))}）",
+                request_key=self._message_idempotency_key(event, {"action": "reversal", "transaction_id": transaction_id}),
+            )
+            return self._pending_reply("reversal", {"transaction_id": transaction_id})
+        if action == "pending":
+            rows = storage.list_pending(self._ledger_id(event), self._session_origin(event))
+            return query_prefix("当前会话没有待确认操作。" if not rows else "当前会话待确认操作：\n" + self._pending_list_text(rows))
         if action == "confirm":
-            if len(tokens) < 2:
-                raise FinanceError("缺少确认令牌。")
-            return self._confirm(event, tokens[1])
+            if len(tokens) > 1 and self._looks_like_legacy_reference(tokens[1]):
+                return "旧版确认参数已停用。请直接发送 /finance confirm；有多项时使用列表中的序号或动作关键词。"
+            return self._confirm(event, tokens[1] if len(tokens) > 1 else None)
         if action == "cancel":
-            if len(tokens) < 2:
-                raise FinanceError("缺少确认令牌。")
-            storage.cancel_pending(self._ledger_id(event), tokens[1])
-            return "已取消待确认操作。"
+            if len(tokens) > 1 and self._looks_like_legacy_reference(tokens[1]):
+                return "旧版取消参数已停用。请直接发送 /finance cancel；有多项时使用列表中的序号或动作关键词。"
+            return self._cancel_pending(event, tokens[1] if len(tokens) > 1 else None)
+        if action == "modify":
+            arguments = tokens[1:]
+            target: str | None = None
+            if arguments and "=" not in arguments[0] and ":" not in arguments[0]:
+                if self._looks_like_legacy_reference(arguments[0]):
+                    return "旧版操作参数已停用。请直接发送 /finance modify；有多项时使用列表中的序号或动作关键词。"
+                target = arguments.pop(0)
+            if not arguments:
+                raise FinanceError("请提供要修改的字段，例如 amount=100。")
+            return self._modify_pending(event, target, " ".join(arguments))
         if action == "goal":
             return self._goal_command(event, tokens[1:])
         if action == "recurring":
             return self._recurring_command(event, tokens[1:])
         if action == "settings":
-            if len(tokens) < 3 or tokens[1].lower() not in {"currency", "timezone"}:
+            key = tokens[1].lower() if len(tokens) > 1 and tokens[1].lower() in {"currency", "timezone"} else ""
+            value = tokens[2] if len(tokens) > 2 else ""
+            if not key:
                 raise FinanceError("用法：/finance settings currency CNY 或 /finance settings timezone Asia/Shanghai")
-            key, value = tokens[1].lower(), tokens[2]
-            if key == "currency":
+            if key == "currency" and value:
                 if len(value) != 3 or not value.isalpha():
                     raise FinanceError("币种必须是 3 位字母代码，例如 CNY。")
                 value = value.upper()
-            else:
+            if key == "timezone" and value:
                 tzinfo(value)
-            token = storage.pending(self._ledger_id(event), "settings_change", {key: value}, self.confirmation_ttl_minutes)
-            return f"设置变更待确认，令牌：{token}。"
+            payload = {key: value or ""}
+            if missing_fields("settings_change", payload):
+                return self._ensure_awaiting(
+                    event,
+                    "settings_change",
+                    payload,
+                    request_key=self._message_idempotency_key(event, {"action": "settings_change", "key": key}),
+                )
+            self._create_pending(event, "settings_change", payload)
+            return self._pending_reply("settings_change", payload)
         if action == "report":
             subaction = tokens[1].lower() if len(tokens) > 1 else "now"
             if subaction in {"now", "day", "week", "month", "year", "daily", "weekly", "monthly", "yearly"}:
                 period = "month" if subaction == "now" else subaction
                 report = report_service.build(self._ledger_id(event), period)
                 return await self._render_report(event, report)
-            if subaction in {"subscribe", "unsubscribe"}:
+            if subaction in {"subscribe", "update", "unsubscribe"}:
                 fields = self._fields(tokens[2:])
                 frequency = fields.get("frequency", "day")
-                if frequency not in {"day", "week", "month"}:
-                    raise FinanceError("报告频率必须是 day、week 或 month。")
-                time_local = fields.get("time", fields.get("time_local", "22:00"))
-                parse_time(time_local)
-                weekday = int(fields.get("weekday", 6))
-                if not 0 <= weekday <= 6:
-                    raise FinanceError("weekday 必须是 0 到 6。")
-                payload = {
-                    "frequency": frequency,
-                    "time_local": time_local,
-                    "action": "subscribe" if subaction == "subscribe" else "unsubscribe",
-                    "weekday": weekday,
-                    "unified_msg_origin": event.unified_msg_origin,
-                }
-                token = storage.pending(self._ledger_id(event), "report_subscription", payload, self.confirmation_ttl_minutes)
-                return f"定时报告变更待确认，令牌：{token}。"
-            raise FinanceError("报告子命令必须是 now、subscribe 或 unsubscribe。")
+                payload = self._report_subscription_payload(
+                    event,
+                    frequency,
+                    subaction,
+                    fields.get("time", fields.get("time_local", "")),
+                    fields.get("weekday", ""),
+                )
+                self._create_pending(event, "report_subscription", payload)
+                return self._pending_reply("report_subscription", payload)
+            raise FinanceError("报告子命令必须是 now、subscribe、update 或 unsubscribe。")
         if action == "category":
             subaction = tokens[1].lower() if len(tokens) > 1 else "list"
             ledger_id = self._ledger_id(event)
@@ -419,14 +745,13 @@ class DisciplinedFinancePlugin(Star):
                 rows = category_service.list(ledger_id)
                 return "分类：" + "、".join(f"{row['id']}:{row['name']}" for row in rows)
             fields = self._fields(tokens[2:])
-            category_id = int(fields.get("id", tokens[2] if len(tokens) > 2 and tokens[2].isdigit() else 0))
+            positional_id = tokens[2] if len(tokens) > 2 and "=" not in tokens[2] and ":" not in tokens[2] else None
+            category_id = int(self._integral(fields.get("id", positional_id), "category_id", minimum=1))
             if subaction == "rename":
-                name = fields.get("name") or fields.get("to")
-                if not name:
-                    raise FinanceError("用法：/finance category rename 分类ID name=新名称")
+                name = fields.get("name") or fields.get("to") or ""
                 payload = {"action": "rename", "category_id": category_id, "target_id": 0, "name": name}
             elif subaction == "merge":
-                target_id = int(fields.get("target", fields.get("target_id", 0)))
+                target_id = int(self._integral(fields.get("target", fields.get("target_id")), "target_id", minimum=1))
                 payload = {"action": "merge", "category_id": category_id, "target_id": target_id, "name": ""}
             elif subaction == "archive":
                 payload = {"action": "archive", "category_id": category_id, "target_id": 0, "name": ""}
@@ -434,8 +759,17 @@ class DisciplinedFinancePlugin(Star):
                 raise FinanceError("分类子命令必须是 list、rename、merge 或 archive。")
             if not any(int(row["id"]) == category_id for row in category_service.list(ledger_id)):
                 raise FinanceError("分类不存在或已归档。")
-            token = storage.pending(ledger_id, "category_change", payload, self.confirmation_ttl_minutes)
-            return f"分类变更待确认，令牌：{token}。"
+            if subaction == "merge" and not any(int(row["id"]) == payload["target_id"] for row in category_service.list(ledger_id)):
+                raise FinanceError("合并目标分类不存在或已归档。")
+            if missing_fields("category_change", payload):
+                return self._ensure_awaiting(
+                    event,
+                    "category_change",
+                    payload,
+                    request_key=self._message_idempotency_key(event, {"action": "category_change", "category_id": category_id, "subaction": subaction}),
+                )
+            self._create_pending(event, "category_change", payload)
+            return self._pending_reply("category_change", payload)
         if action == "export":
             rows = storage.list_transactions(self._ledger_id(event), limit=200)
             if len(tokens) > 1 and tokens[1].lower() == "json":
@@ -454,42 +788,79 @@ class DisciplinedFinancePlugin(Star):
         if not tokens or tokens[0] == "list":
             rows = goal_service.list(ledger_id)
             if not rows:
-                return "还没有攒钱目标。"
-            return "\n".join(
+                return query_prefix("还没有攒钱目标。")
+            return query_prefix("\n".join(
                 f"#{row['id']} {row['name']}：{self._format(self._ledger_id(event), row['balance_minor'])}/{self._format(self._ledger_id(event), row['target_amount_minor'])}"
                 for row in rows
-            )
-        if tokens[0] == "add" and len(tokens) >= 3:
+            ))
+        if tokens[0] == "add":
             fields = self._fields(tokens[3:])
-            parse_amount(tokens[2], int(storage.get_ledger(ledger_id)["currency_precision"]))
-            if fields.get("deadline"):
-                try:
-                    date.fromisoformat(fields["deadline"])
-                except ValueError as exc:
-                    raise FinanceError("截止日期必须是 YYYY-MM-DD。") from exc
-            token = storage.pending(
-                ledger_id, "goal_create",
-                {"name": tokens[1], "target_amount": tokens[2], "deadline": fields.get("deadline"), "priority": int(fields.get("priority", 0))},
-                self.confirmation_ttl_minutes,
-            )  # type: ignore[union-attr]
-            return f"请发送 /finance confirm {token} 确认创建攒钱目标。"
+            name = tokens[1] if len(tokens) > 1 else ""
+            target_amount = tokens[2] if len(tokens) > 2 else ""
+            if name and target_amount:
+                precision = int(storage.get_ledger(ledger_id)["currency_precision"])
+                parse_amount(target_amount, precision)
+            payload = {
+                "name": name,
+                "target_amount": target_amount,
+                "deadline": self._validate_date(fields.get("deadline"), "截止日期"),
+                "priority": self._integral(fields.get("priority", 0), "priority"),
+            }
+            if missing_fields("goal_create", payload):
+                return self._ensure_awaiting(
+                    event,
+                    "goal_create",
+                    payload,
+                    request_key=self._message_idempotency_key(event, {"action": "goal_create"}),
+                )
+            self._create_pending(event, "goal_create", payload)
+            return self._pending_reply("goal_create", payload)
         subaction = tokens[0]
-        if subaction in {"deposit", "withdraw"} and len(tokens) >= 3:
-            goal_id, amount = int(tokens[1]), tokens[2]
-            goal = next((row for row in storage.list_goals(ledger_id, include_archived=True) if int(row["id"]) == goal_id), None)
-            if not goal or goal["archived"]:
-                raise FinanceError("攒钱目标不存在或已归档。")
-            parse_amount(amount, int(storage.get_ledger(ledger_id)["currency_precision"]))
-            token = storage.pending(ledger_id, "goal_transfer", {"goal_id": goal_id, "amount": amount, "direction": subaction, "note": ""}, self.confirmation_ttl_minutes)
-            return f"目标转账待确认，令牌：{token}。"
-        if subaction in {"edit", "archive"} and len(tokens) >= 2:
-            goal_id = int(tokens[1])
-            goal = next((row for row in storage.list_goals(ledger_id, include_archived=True) if int(row["id"]) == goal_id), None)
-            if not goal or (goal["archived"] and subaction != "archive"):
-                raise FinanceError("攒钱目标不存在或已归档。")
+        if subaction in {"deposit", "withdraw"}:
+            goal_id = self._integral(tokens[1], "goal_id", minimum=1, optional=True)
+            amount = tokens[2] if len(tokens) > 2 else ""
+            if goal_id is not None and amount:
+                goal = next((row for row in storage.list_goals(ledger_id, include_archived=True) if int(row["id"]) == goal_id), None)
+                if not goal or goal["archived"]:
+                    raise FinanceError("攒钱目标不存在或已归档。")
+                parse_amount(amount, int(storage.get_ledger(ledger_id)["currency_precision"]))
+            fields = self._fields(tokens[3:])
+            payload = {"goal_id": goal_id, "amount": amount, "direction": subaction, "note": fields.get("note", "")}
+            if missing_fields("goal_transfer", payload):
+                return self._ensure_awaiting(
+                    event,
+                    "goal_transfer",
+                    payload,
+                    request_key=self._message_idempotency_key(event, {"action": "goal_transfer", "direction": subaction}),
+                )
+            self._create_pending(event, "goal_transfer", payload)
+            return self._pending_reply("goal_transfer", payload)
+        if subaction in {"edit", "archive"}:
+            goal_id = self._integral(tokens[1], "goal_id", minimum=1, optional=True)
             fields = self._fields(tokens[2:])
-            token = storage.pending(ledger_id, "goal_change", {"goal_id": goal_id, "action": subaction, "name": fields.get("name", ""), "target_amount": fields.get("target_amount", ""), "deadline": fields.get("deadline", ""), "priority": int(fields.get("priority", 0))}, self.confirmation_ttl_minutes)
-            return f"目标变更待确认，令牌：{token}。"
+            payload: dict[str, Any] = {"goal_id": goal_id, "action": subaction}
+            if goal_id is not None:
+                goal = next((row for row in storage.list_goals(ledger_id, include_archived=True) if int(row["id"]) == goal_id), None)
+                if not goal or (goal["archived"] and subaction != "archive"):
+                    raise FinanceError("攒钱目标不存在或已归档。")
+            for key in ("name", "target_amount", "deadline", "priority"):
+                if key in fields:
+                    payload[key] = fields[key]
+            if payload.get("target_amount"):
+                parse_amount(payload["target_amount"], int(storage.get_ledger(ledger_id)["currency_precision"]))
+            if payload.get("deadline"):
+                payload["deadline"] = self._validate_date(payload["deadline"], "截止日期")
+            if "priority" in payload and payload["priority"] not in (None, ""):
+                payload["priority"] = self._integral(payload["priority"], "priority")
+            if missing_fields("goal_change", payload):
+                return self._ensure_awaiting(
+                    event,
+                    "goal_change",
+                    payload,
+                    request_key=self._message_idempotency_key(event, {"action": "goal_change", "subaction": subaction}),
+                )
+            self._create_pending(event, "goal_change", payload)
+            return self._pending_reply("goal_change", payload)
         raise FinanceError("用法：/finance goal list|add|deposit|withdraw|edit|archive")
 
     def _recurring_command(self, event: AstrMessageEvent, tokens: list[str]) -> str:
@@ -498,170 +869,419 @@ class DisciplinedFinancePlugin(Star):
         if not tokens or tokens[0] == "list":
             rows = storage.list_recurring(ledger_id)
             if not rows:
-                return "还没有固定收支规则。"
-            return "\n".join(
+                return query_prefix("还没有固定收支规则。")
+            return query_prefix("\n".join(
                 f"#{row['id']} {row['flow_type']} {row['amount_minor']} {row['frequency']} {row['time_local']} {'启用' if row['enabled'] else '暂停'}"
                 for row in rows
-            )
+            ))
         subaction = tokens[0]
-        if subaction == "add" and len(tokens) >= 3:
+        if subaction == "add":
             fields = self._fields(tokens[3:])
-            flow_type, amount = tokens[1], tokens[2]
+            flow_type = tokens[1].lower() if len(tokens) > 1 else ""
+            amount = tokens[2] if len(tokens) > 2 else ""
             frequency = fields.get("frequency", "monthly")
-            if frequency not in {"daily", "weekly", "monthly", "yearly"}:
-                raise FinanceError("frequency 必须是 daily、weekly、monthly 或 yearly。")
             time_local = fields.get("time", fields.get("time_local", "22:00"))
-            parse_time(time_local)
-            category_id, _ = storage.category(ledger_id, fields.get("category", "其他"), flow_type, "user")
-            payload = self._recurring_payload(flow_type, amount, frequency, time_local, category_id, fields)
-            token = storage.pending(ledger_id, "recurring_create", payload, self.confirmation_ttl_minutes)
-            return f"固定收支规则待确认，令牌：{token}。"
-        if subaction in {"edit", "pause", "resume", "remove"} and len(tokens) >= 2:
-            rule_id = int(tokens[1])
-            storage.recurring(ledger_id, rule_id)
+            payload = self._recurring_payload(flow_type, amount, frequency, time_local, fields.get("category", "其他"), fields, source="user")
+            if missing_fields("recurring_create", payload):
+                return self._ensure_awaiting(
+                    event,
+                    "recurring_create",
+                    payload,
+                    request_key=self._message_idempotency_key(event, {"action": "recurring_create", "flow_type": flow_type, "amount": amount, "frequency": frequency}),
+                )
+            payload = self._validate_recurring_payload(ledger_id, payload)
+            self._create_pending(event, "recurring_create", payload)
+            return self._pending_reply("recurring_create", payload)
+        if subaction in {"edit", "pause", "resume", "remove"}:
+            rule_id = self._integral(tokens[1], "rule_id", minimum=1, optional=True)
+            if rule_id is not None:
+                storage.recurring(ledger_id, rule_id)
             fields = self._fields(tokens[2:])
             action_name = "archive" if subaction == "remove" else subaction
             payload = {"rule_id": rule_id, "action": action_name, "fields": fields}
-            token = storage.pending(ledger_id, "recurring_change", payload, self.confirmation_ttl_minutes)
-            return f"固定收支变更待确认，令牌：{token}。"
+            if missing_fields("recurring_change", payload):
+                return self._ensure_awaiting(
+                    event,
+                    "recurring_change",
+                    payload,
+                    request_key=self._message_idempotency_key(event, {"action": "recurring_change", "subaction": subaction}),
+                )
+            if action_name == "edit":
+                self._validate_recurring_change(ledger_id, payload)
+            self._create_pending(event, "recurring_change", payload)
+            return self._pending_reply("recurring_change", payload)
         raise FinanceError("用法：/finance recurring list|add|edit|pause|resume|remove")
 
-    def _recurring_payload(self, flow_type: str, amount: str, frequency: str, time_local: str, category_id: int, fields: dict[str, str]) -> dict[str, Any]:
-        if flow_type not in {"income", "expense"}:
+    def _recurring_payload(
+        self,
+        flow_type: str,
+        amount: str,
+        frequency: str,
+        time_local: str,
+        category: str,
+        fields: dict[str, str],
+        *,
+        source: str = "user",
+    ) -> dict[str, Any]:
+        flow_type = flow_type.lower()
+        frequency = frequency.lower()
+        if flow_type and flow_type not in {"income", "expense"}:
             raise FinanceError("固定收支方向必须是 income 或 expense。")
+        monthly_day = fields.get("day_of_month")
+        yearly_day = fields.get("year_day")
+        if frequency == "monthly" and monthly_day is None:
+            monthly_day = fields.get("day")
+        if frequency == "yearly" and yearly_day is None:
+            yearly_day = fields.get("day")
         return {
             "flow_type": flow_type,
             "amount": amount,
-            "category_id": category_id,
+            "category": category,
+            "category_source": source,
             "note": fields.get("note", ""),
             "frequency": frequency,
             "time_local": time_local,
-            "timezone_name": fields.get("timezone", DEFAULT_TIMEZONE),
-            "weekday": int(fields["weekday"]) if fields.get("weekday") else None,
-            "day_of_month": int(fields["day"]) if fields.get("day") else None,
-            "month": int(fields["month"]) if fields.get("month") else None,
-            "day": int(fields["year_day"]) if fields.get("year_day") else None,
+            "timezone_name": fields.get("timezone") or None,
+            "weekday": self._integral(fields.get("weekday"), "weekday", minimum=0, maximum=6, optional=True),
+            "day_of_month": self._integral(monthly_day, "day_of_month", minimum=1, maximum=31, optional=True),
+            "month": self._integral(fields.get("month"), "month", minimum=1, maximum=12, optional=True),
+            "day": self._integral(yearly_day, "day", minimum=1, maximum=31, optional=True),
             "start_date": fields.get("start_date"),
             "end_date": fields.get("end_date"),
         }
 
-    def _confirm(self, event: AstrMessageEvent, token: str) -> str:
+    @staticmethod
+    def _amount_from_minor(minor: int, precision: int) -> str:
+        base = 10**precision
+        whole, fraction = divmod(int(minor), base)
+        return str(whole) if precision == 0 else f"{whole}.{fraction:0{precision}d}"
+
+    def _validate_recurring_change(self, ledger_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        storage, *_ = self._services()
+        rule_id = int(self._integral(payload.get("rule_id"), "rule_id", minimum=1))
+        rule = storage.recurring(ledger_id, rule_id)
+        fields = dict(payload.get("fields") or {})
+        if "time" in fields and "time_local" not in fields:
+            fields["time_local"] = fields.pop("time")
+        allowed = {"amount", "category", "time_local", "note", "frequency", "weekday", "day_of_month", "month", "day", "start_date", "end_date"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise FinanceError("不支持修改字段：" + "、".join(sorted(unknown)))
+        fields = {key: value for key, value in fields.items() if key in allowed and value not in (None, "")}
+        if not fields:
+            raise FinanceError("没有可修改的固定收支字段。")
+        ledger = storage.get_ledger(ledger_id)
+        if "amount" in fields:
+            parse_amount(str(fields["amount"]), int(ledger["currency_precision"]))
+        if "category" in fields and not str(fields["category"]).strip():
+            raise FinanceError("分类不能为空。")
+        if "time_local" in fields:
+            parse_time(str(fields["time_local"]))
+        if "frequency" in fields:
+            fields["frequency"] = str(fields["frequency"]).lower()
+            if fields["frequency"] not in {"daily", "weekly", "monthly", "yearly"}:
+                raise FinanceError("frequency 必须是 daily、weekly、monthly 或 yearly。")
+        for key, minimum, maximum in (("weekday", 0, 6), ("day_of_month", 1, 31), ("month", 1, 12), ("day", 1, 31)):
+            if key in fields:
+                fields[key] = self._integral(fields[key], key, minimum=minimum, maximum=maximum)
+        for key, label in (("start_date", "开始日期"), ("end_date", "结束日期")):
+            if key in fields:
+                fields[key] = self._validate_date(fields[key], label)
+        frequency = fields.get("frequency", rule["frequency"])
+        weekday = fields.get("weekday", rule.get("weekday"))
+        day_of_month = fields.get("day_of_month", rule.get("day_of_month"))
+        month = fields.get("month", rule.get("month"))
+        day = fields.get("day", rule.get("day"))
+        if frequency == "weekly" and weekday is None:
+            raise FinanceError("每周固定收支必须提供 weekday。")
+        if frequency == "monthly" and day_of_month is None:
+            raise FinanceError("每月固定收支必须提供 day_of_month。")
+        if frequency == "yearly" and (month is None or day is None):
+            raise FinanceError("每年固定收支必须同时提供 month 和 day。")
+        payload["rule_id"] = rule_id
+        payload["fields"] = fields
+        return payload
+
+    def _execute_pending_payload(self, event: AstrMessageEvent, action_type: str, payload: dict[str, Any]) -> str:
         storage, ledger_service, category_service, goal_service, recurring_service, _ = self._services()
-        action_type, payload = storage.consume_pending(self._ledger_id(event), token)
+        ledger_id = self._ledger_id(event)
         platform, sender = self._identity(event)
         if action_type == "reversal":
-            row = ledger_service.reverse(platform, sender, int(payload["transaction_id"]))
-            return f"已撤销流水 #{payload['transaction_id']}，当前可花余额：{self._format(self._ledger_id(event), row['balance_minor'])}。"
+            transaction_id = int(self._integral(payload.get("transaction_id"), "transaction_id", minimum=1))
+            row = ledger_service.reverse(platform, sender, transaction_id)
+            return f"已撤销流水 #{transaction_id}，当前可花余额：{self._format(ledger_id, row['balance_minor'])}。"
         if action_type == "goal_create":
-            goal = goal_service.create(self._ledger_id(event), **payload)
+            payload = dict(payload)
+            payload["priority"] = int(self._integral(payload.get("priority", 0), "priority"))
+            payload["deadline"] = self._validate_date(payload.get("deadline"), "截止日期")
+            goal = goal_service.create(ledger_id, **payload)
             return f"已创建攒钱目标 #{goal['id']}：{goal['name']}。"
         if action_type == "goal_transfer":
-            row = ledger_service.transfer_to_goal(platform, sender, int(payload["goal_id"]), payload["amount"], direction=payload["direction"], note=payload.get("note", ""))
-            return f"目标转账完成，流水 #{row['id']}，当前可花余额：{self._format(self._ledger_id(event), row['balance_minor'])}。"
+            goal_id = int(self._integral(payload.get("goal_id"), "goal_id", minimum=1))
+            row = ledger_service.transfer_to_goal(platform, sender, goal_id, payload["amount"], direction=payload["direction"], note=payload.get("note", ""))
+            return f"目标转账完成，流水 #{row['id']}，当前可花余额：{self._format(ledger_id, row['balance_minor'])}。"
         if action_type == "recurring_create":
-            rule = recurring_service.create(self._ledger_id(event), **payload)
+            validated = self._validate_recurring_payload(ledger_id, payload)
+            category_name = str(validated.pop("category", None) or "其他")
+            category_source = str(validated.pop("category_source", None) or "user")
+            validated["category_id"], _ = storage.category(
+                ledger_id,
+                category_name,
+                validated["flow_type"],
+                category_source,
+            )
+            rule = recurring_service.create(ledger_id, **validated)
             return f"已创建固定收支规则 #{rule['id']}，下一次执行：{rule['next_run_at']}。"
         if action_type == "recurring_change":
-            rule = storage.recurring(self._ledger_id(event), int(payload["rule_id"]))
+            rule_id = int(self._integral(payload.get("rule_id"), "rule_id", minimum=1))
+            rule = storage.recurring(ledger_id, rule_id)
             action = payload["action"]
             if action == "pause":
-                storage.update_recurring(self._ledger_id(event), int(rule["id"]), enabled=0)
-                return f"固定收支规则 #{rule['id']} 已暂停。"
+                storage.update_recurring(ledger_id, rule_id, enabled=0)
+                return f"固定收支规则 #{rule_id} 已暂停。"
             if action == "resume":
-                storage.update_recurring(self._ledger_id(event), int(rule["id"]), enabled=1)
-                return f"固定收支规则 #{rule['id']} 已恢复。"
-            if action == "edit":
-                fields = payload.get("fields", {})
-                ledger_id = self._ledger_id(event)
-                updates: dict[str, Any] = {}
-                if fields.get("amount"):
-                    updates["amount_minor"] = parse_amount(fields["amount"], int(storage.get_ledger(ledger_id)["currency_precision"]))
-                if fields.get("note") is not None:
-                    updates["note"] = fields["note"]
-                if fields.get("category"):
-                    updates["category_id"], _ = storage.category(ledger_id, fields["category"], rule["flow_type"], "user")
-                if fields.get("time") or fields.get("time_local"):
-                    updates["time_local"] = fields.get("time") or fields.get("time_local")
-                    parse_time(updates["time_local"])
-                if fields.get("end_date"):
-                    date.fromisoformat(fields["end_date"])
-                    updates["end_date"] = fields["end_date"]
-                if not updates:
-                    raise FinanceError("没有可修改的固定收支字段。")
-                updated = storage.update_recurring(ledger_id, int(rule["id"]), **updates)
-                return f"固定收支规则 #{updated['id']} 已更新。"
-            storage.update_recurring(self._ledger_id(event), int(rule["id"]), enabled=0)
-            return f"固定收支规则 #{rule['id']} 已归档。"
-        if action_type == "goal_change":
-            action = payload["action"]
+                storage.update_recurring(ledger_id, rule_id, enabled=1)
+                return f"固定收支规则 #{rule_id} 已恢复。"
             if action == "archive":
-                goal_service.archive(self._ledger_id(event), int(payload["goal_id"]))
-                return f"攒钱目标 #{payload['goal_id']} 已归档。"
-            goal_service.edit(
-                self._ledger_id(event),
-                int(payload["goal_id"]),
-                name=payload.get("name") or None,
-                target_amount=payload.get("target_amount") or None,
-                deadline=payload.get("deadline") or None,
-                priority=payload.get("priority"),
+                storage.update_recurring(ledger_id, rule_id, enabled=0)
+                return f"固定收支规则 #{rule_id} 已归档。"
+            if action != "edit":
+                raise FinanceError("固定收支变更动作无效。")
+            validated = self._validate_recurring_change(ledger_id, dict(payload))
+            fields = validated["fields"]
+            updates: dict[str, Any] = {}
+            if "amount" in fields:
+                updates["amount_minor"] = parse_amount(str(fields["amount"]), int(storage.get_ledger(ledger_id)["currency_precision"]))
+            if "note" in fields:
+                updates["note"] = str(fields["note"])
+            if "category" in fields:
+                updates["category_id"], _ = storage.category(ledger_id, str(fields["category"]), rule["flow_type"], "user")
+            for key in ("frequency", "weekday", "day_of_month", "month", "day", "time_local", "start_date", "end_date"):
+                if key in fields:
+                    updates[key] = fields[key]
+            schedule = {key: updates.get(key, rule.get(key)) for key in ("frequency", "weekday", "day_of_month", "month", "day", "time_local")}
+            zone = tzinfo(rule["timezone"])
+            next_local = next_recurring_datetime(
+                utc_now().astimezone(zone), schedule["frequency"], parse_time(schedule["time_local"]),
+                weekday=schedule["weekday"], day_of_month=schedule["day_of_month"], month=schedule["month"], day=schedule["day"],
             )
-            return f"攒钱目标 #{payload['goal_id']} 已更新。"
+            updates["next_run_at"] = iso_utc(next_local)
+            updated = storage.update_recurring(ledger_id, rule_id, **updates)
+            return f"固定收支规则 #{updated['id']} 已更新。"
+        if action_type == "goal_change":
+            goal_id = int(self._integral(payload.get("goal_id"), "goal_id", minimum=1))
+            if payload["action"] == "archive":
+                goal_service.archive(ledger_id, goal_id)
+                return f"攒钱目标 #{goal_id} 已归档。"
+            fields: dict[str, Any] = {}
+            for key in ("name", "target_amount", "deadline", "priority"):
+                if key in payload:
+                    fields[key] = payload[key]
+            if "priority" in fields:
+                fields["priority"] = self._integral(fields["priority"], "priority")
+            if "deadline" in fields:
+                fields["deadline"] = self._validate_date(fields["deadline"], "截止日期")
+            goal_service.edit(ledger_id, goal_id, **fields)
+            return f"攒钱目标 #{goal_id} 已更新。"
         if action_type == "category_change":
             action = payload["action"]
-            ledger_id = self._ledger_id(event)
+            category_id = int(self._integral(payload.get("category_id"), "category_id", minimum=1))
             if action == "rename":
-                category_service.rename(ledger_id, int(payload["category_id"]), payload["name"])
+                category_service.rename(ledger_id, category_id, payload["name"])
                 return "分类已重命名。"
             if action == "merge":
-                category_service.merge(ledger_id, int(payload["category_id"]), int(payload["target_id"]))
+                target_id = int(self._integral(payload.get("target_id"), "target_id", minimum=1))
+                category_service.merge(ledger_id, category_id, target_id)
                 return "分类已合并，历史流水已指向保留分类。"
-            category_service.archive(ledger_id, int(payload["category_id"]))
+            category_service.archive(ledger_id, category_id)
             return "分类已归档。"
         if action_type == "report_subscription":
-            ledger_id = self._ledger_id(event)
-            if payload["action"] == "unsubscribe":
-                storage.delete_subscription(ledger_id, payload["frequency"])
-                return f"{payload['frequency']}报告订阅已取消。"
-            ledger = storage.get_ledger(ledger_id)
-            zone = tzinfo(ledger["timezone"])
-            now_local = utc_now().astimezone(zone)
             frequency = payload["frequency"]
-            mapped = {"day": "daily", "week": "weekly", "month": "monthly"}
+            action = payload["action"]
+            if action == "unsubscribe":
+                storage.delete_subscription(ledger_id, frequency)
+                return f"{frequency}报告订阅已取消。"
+            existing = storage.connection.execute(
+                "SELECT id FROM report_subscriptions WHERE ledger_id=? AND frequency=? AND enabled=1",
+                (ledger_id, frequency),
+            ).fetchone()
+            if action == "update" and not existing:
+                raise FinanceError("该频率尚未订阅，不能修改；请先订阅。")
+            ledger = storage.get_ledger(ledger_id)
+            now_local = utc_now().astimezone(tzinfo(ledger["timezone"]))
             next_local = next_recurring_datetime(
-                now_local,
-                mapped[frequency],
-                parse_time(payload["time_local"]),
-                weekday=payload.get("weekday"),
-                day_of_month=now_local.day,
+                now_local, {"day": "daily", "week": "weekly", "month": "monthly"}[frequency],
+                parse_time(payload["time_local"]), weekday=payload.get("weekday"), day_of_month=now_local.day,
             )
-            subscription = storage.create_or_update_subscription(
-                ledger_id,
-                {
-                    "frequency": frequency,
-                    "unified_msg_origin": payload["unified_msg_origin"],
-                    "time_local": payload["time_local"],
-                    "weekday": payload.get("weekday"),
-                    "timezone": ledger["timezone"],
-                    "next_run_at": iso_utc(next_local),
-                },
-            )
-            return f"{frequency}报告已订阅，下一次发送：{subscription['next_run_at']}。"
+            subscription = storage.create_or_update_subscription(ledger_id, {
+                "frequency": frequency, "unified_msg_origin": payload["unified_msg_origin"],
+                "time_local": payload["time_local"], "weekday": payload.get("weekday"),
+                "timezone": ledger["timezone"], "next_run_at": iso_utc(next_local), "enabled": 1,
+            })
+            verb = "已修改" if action == "update" else "已订阅"
+            return f"{frequency}报告{verb}，下一次发送：{subscription['next_run_at']}。"
         if action_type == "settings_change":
-            ledger_id = self._ledger_id(event)
-            storage.update_ledger_settings(
-                ledger_id,
-                currency=payload.get("currency"),
-                timezone_name=payload.get("timezone"),
-            )
+            storage.update_ledger_settings(ledger_id, currency=payload.get("currency"), timezone_name=payload.get("timezone"))
             return "账本设置已更新。"
         raise FinanceError("待确认操作类型未知。")
+
+    def _result_title(self, action_type: str) -> str:
+        return {
+            "reversal": "撤销流水",
+            "goal_create": "创建攒钱目标",
+            "goal_transfer": "目标资金转账",
+            "recurring_create": "创建固定收支规则",
+            "recurring_change": "修改固定收支规则",
+            "category_change": "修改分类",
+            "report_subscription": "修改定时报告",
+            "settings_change": "修改账本设置",
+        }.get(action_type, "账本操作") + "已确认"
+
+    def _confirmed_reply(self, action_type: str, detail: str) -> str:
+        return envelope(self._result_title(action_type), [("结果", detail)], "CONFIRMED")
+
+    def _confirm(self, event: AstrMessageEvent, target: object = None) -> str:
+        storage, *_ = self._services()
+        pending = self._resolve_pending(event, target, include_confirmed=True)
+        if pending.get("status") == "confirmed" and pending.get("result_text"):
+            return self._confirmed_reply(str(pending.get("action_type") or "pending"), str(pending["result_text"]))
+        if pending.get("status") == "awaiting_input":
+            payload = json.loads(pending["payload_json"])
+            return awaiting_reply(pending["action_type"], payload)
+        claimed = storage.claim_pending(int(pending["id"]), self._ledger_id(event), self._session_origin(event))
+        if claimed.get("status") == "confirmed" and claimed.get("result_text"):
+            return self._confirmed_reply(str(claimed["action_type"]), str(claimed["result_text"]))
+        try:
+            payload = json.loads(claimed["payload_json"])
+            result = self._execute_pending_payload(event, claimed["action_type"], payload)
+        except Exception as exc:  # noqa: BLE001
+            storage.fail_pending(int(claimed["id"]), str(exc))
+            return self._rejected(ACTION_LABELS.get(claimed["action_type"], claimed["action_type"]), str(exc))
+        storage.complete_pending(int(claimed["id"]), result)
+        return self._confirmed_reply(claimed["action_type"], result)
+
+    def _cancel_pending(self, event: AstrMessageEvent, target: object = None) -> str:
+        storage, *_ = self._services()
+        pending = self._resolve_pending(event, target)
+        storage.cancel_pending_by_id(int(pending["id"]), self._ledger_id(event), self._session_origin(event))
+        return envelope("已取消", [("操作", pending.get("summary") or self._pending_summary(pending["action_type"], json.loads(pending["payload_json"])))], "CANCELLED")
+
+    def _modify_pending(self, event: AstrMessageEvent, target: object = None, instruction: str = "", **changes: object) -> str:
+        storage, *_ = self._services()
+        pending = self._resolve_pending(event, target)
+        payload = json.loads(pending["payload_json"])
+        supplied = {key: value for key, value in changes.items() if value not in (None, "")}
+        if instruction.strip():
+            supplied.update(self._fields(shlex.split(instruction)))
+        if not supplied:
+            raise FinanceError("没有提供要修改的字段。")
+        action_type = pending["action_type"]
+        allowed_by_action = {
+            "recurring_create": {"flow_type", "amount", "category", "time_local", "note", "frequency", "weekday", "day_of_month", "month", "day", "start_date", "end_date"},
+            "goal_create": {"name", "target_amount", "deadline", "priority"},
+            "goal_transfer": {"amount", "note", "direction"},
+            "goal_change": {"action", "name", "target_amount", "deadline", "priority"},
+            "recurring_change": {"rule_id", "amount", "category", "time_local", "note", "frequency", "weekday", "day_of_month", "month", "day", "start_date", "end_date"},
+            "settings_change": {"currency", "timezone"},
+            "category_change": {"action", "name", "target_id"},
+            "reversal": {"transaction_id", "text"},
+            "report_subscription": {"frequency", "action", "time_local", "weekday"},
+        }
+        if action_type not in allowed_by_action:
+            raise FinanceError("这类待确认操作暂不支持修改，请取消后重新发起。")
+        unknown = set(supplied) - allowed_by_action[action_type]
+        if unknown:
+            raise FinanceError("不支持修改字段：" + "、".join(sorted(unknown)))
+        ledger_id = self._ledger_id(event)
+        precision = int(storage.get_ledger(ledger_id)["currency_precision"])
+        if action_type == "recurring_create":
+            for key in ("flow_type", "amount", "time_local", "note", "frequency", "weekday", "day_of_month", "month", "day", "start_date", "end_date"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if "category" in supplied:
+                payload["category"] = str(supplied["category"])
+            if not missing_fields(action_type, payload):
+                payload = self._validate_recurring_payload(ledger_id, payload)
+        elif action_type == "goal_create":
+            for key in ("name", "target_amount", "deadline", "priority"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if not missing_fields(action_type, payload):
+                if not str(payload.get("name", "")).strip():
+                    raise FinanceError("目标名称不能为空。")
+                parse_amount(str(payload.get("target_amount", "")), precision)
+                payload["deadline"] = self._validate_date(payload.get("deadline"), "截止日期")
+                payload["priority"] = self._integral(payload.get("priority", 0), "priority")
+        elif action_type == "goal_transfer":
+            for key in ("amount", "note", "direction"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if "amount" in supplied and payload.get("amount"):
+                parse_amount(str(payload["amount"]), precision)
+        elif action_type == "goal_change":
+            for key in ("action", "name", "target_amount", "deadline", "priority"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if payload.get("target_amount"):
+                parse_amount(str(payload["target_amount"]), precision)
+            if payload.get("deadline"):
+                payload["deadline"] = self._validate_date(payload["deadline"], "截止日期")
+            if payload.get("priority") not in (None, ""):
+                payload["priority"] = self._integral(payload["priority"], "priority")
+        elif action_type == "recurring_change":
+            if "rule_id" in supplied:
+                payload["rule_id"] = self._integral(supplied["rule_id"], "rule_id", minimum=1)
+            if payload.get("action") != "edit":
+                raise FinanceError("暂停、恢复或归档操作不能修改字段，请取消后重新发起。")
+            fields = dict(payload.get("fields") or {})
+            for key in ("amount", "category", "time_local", "note", "frequency", "weekday", "day_of_month", "month", "day", "start_date", "end_date"):
+                if key in supplied:
+                    fields[key] = supplied[key]
+            payload["fields"] = fields
+            if not missing_fields(action_type, payload):
+                payload = self._validate_recurring_change(ledger_id, payload)
+        elif action_type == "settings_change":
+            for key in ("currency", "timezone"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if payload.get("currency") and (len(str(payload["currency"])) != 3 or not str(payload["currency"]).isalpha()):
+                raise FinanceError("币种必须是 3 位字母代码，例如 CNY。")
+            if payload.get("timezone"):
+                tzinfo(str(payload["timezone"]))
+        elif action_type == "category_change":
+            for key in ("action", "name", "target_id"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if payload.get("name") in (None, "") and payload.get("action") in {"rename", None} and not supplied.get("name"):
+                payload["action"] = payload.get("action") or "rename"
+        elif action_type == "reversal":
+            for key in ("transaction_id", "text"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if "transaction_id" in supplied and payload.get("transaction_id"):
+                payload["transaction_id"] = self._integral(payload["transaction_id"], "transaction_id", minimum=1)
+        elif action_type == "report_subscription":
+            for key in ("frequency", "action", "time_local", "weekday"):
+                if key in supplied:
+                    payload[key] = supplied[key]
+            if payload.get("frequency") not in (None, "") and str(payload["frequency"]) not in {"day", "week", "month"}:
+                raise FinanceError("报告频率必须是 day、week 或 month。")
+            if payload.get("action") not in (None, "") and str(payload["action"]) not in {"subscribe", "update", "unsubscribe"}:
+                raise FinanceError("报告动作必须是 subscribe、update 或 unsubscribe。")
+        if pending["status"] == "awaiting_input" and missing_fields(action_type, payload):
+            summary = f"待补充参数：{self._pending_summary(action_type, payload)}"
+            storage.update_pending(int(pending["id"]), ledger_id, self._session_origin(event), payload, summary)
+            return awaiting_reply(action_type, payload)
+        summary = self._pending_summary(action_type, payload)
+        storage.update_pending(int(pending["id"]), ledger_id, self._session_origin(event), payload, summary, status="pending")
+        return pending_reply(action_type, summary)
 
     async def _tool_guard(self, event: AstrMessageEvent) -> tuple[str, str]:
         self._ensure_private(event)
         return self._identity(event)
 
     @filter.llm_tool(name="finance_record")
-    async def finance_record(self, event: AstrMessageEvent, flow_type: str, amount: str, category: str = "其他", note: str = "", occurred_at: str = "") -> MessageEventResult:
+    async def finance_record(self, event: AstrMessageEvent, flow_type: str = "", amount: str = "", category: str = "其他", note: str = "", occurred_at: str = "") -> MessageEventResult:
         """记录一笔收入或支出。
 
         Args:
@@ -673,6 +1293,8 @@ class DisciplinedFinancePlugin(Star):
         """
         try:
             platform, sender = await self._tool_guard(event)
+            if flow_type not in {"income", "expense"} or not str(amount).strip():
+                raise FinanceError("缺少流水方向或金额；请提供 income/expense 和金额。")
             row = self.ledger_service.record(
                 platform,
                 sender,
@@ -694,12 +1316,12 @@ class DisciplinedFinancePlugin(Star):
                     },
                 ),
             )  # type: ignore[union-attr]
-            yield event.plain_result(self.ledger_service.render_transaction(row))  # type: ignore[union-attr]
+            yield event.plain_result(envelope("已入账", [("详情", self.ledger_service.render_transaction(row))], "CONFIRMED"))  # type: ignore[union-attr]
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected("记录流水", str(exc)))
 
     @filter.llm_tool(name="finance_search")
-    async def finance_search(self, event: AstrMessageEvent, text: str = "", flow_type: str = "", category: str = "", period: str = "", transaction_id: int = 0, min_amount: str = "", max_amount: str = "", limit: int = 20) -> MessageEventResult:
+    async def finance_search(self, event: AstrMessageEvent, text: str = "", flow_type: str = "", category: str = "", period: str = "", transaction_id: str = "", min_amount: str = "", max_amount: str = "", limit: str = "20") -> MessageEventResult:
         """查询账本流水。
 
         Args:
@@ -707,17 +1329,19 @@ class DisciplinedFinancePlugin(Star):
             flow_type(string): 可选 income、expense、reversal 或 goal_deposit。
             category(string): 分类名称或分类关键词。
             period(string): day、week、month 或 year。
-            transaction_id(number): 精确流水 ID，可选。
+            transaction_id(string): 精确流水 ID，可选。
             min_amount(string): 最小金额，可选。
             max_amount(string): 最大金额，可选。
-            limit(number): 返回条数，最多 200。
+            limit(string): 返回条数，最多 200。
         """
         try:
             platform, sender = await self._tool_guard(event)
             ledger = self.storage.get_ledger(self._ledger_id(event))
-            filters: dict[str, Any] = {"text": text or category or None, "flow_type": flow_type or None, "limit": limit}
-            if transaction_id:
-                filters["transaction_id"] = transaction_id
+            normalized_limit = int(self._integral(limit, "limit", minimum=1, maximum=200))
+            normalized_transaction_id = self._integral(transaction_id, "transaction_id", minimum=1, optional=True, sentinel=0)
+            filters: dict[str, Any] = {"text": text or category or None, "flow_type": flow_type or None, "limit": normalized_limit}
+            if normalized_transaction_id is not None:
+                filters["transaction_id"] = normalized_transaction_id
             if min_amount:
                 filters["min_amount_minor"] = parse_amount(min_amount, int(ledger["currency_precision"]))
             if max_amount:
@@ -726,89 +1350,128 @@ class DisciplinedFinancePlugin(Star):
                 start, end, _ = _period_bounds(period, utc_now(), ledger["timezone"])
                 filters["start_at"], filters["end_at"] = iso_utc(start), iso_utc(end)
             rows = self.ledger_service.search(platform, sender, **filters)  # type: ignore[union-attr]
-            yield event.plain_result("没有找到流水。" if not rows else "\n".join(f"#{row['id']} {row['occurred_at'][:16]} {row['flow_type']} {row['amount_minor']} {row.get('category_name') or '其他'} {row['note']}" for row in rows))
+            yield event.plain_result(query_prefix("没有找到流水。" if not rows else "\n".join(f"#{row['id']} {row['occurred_at'][:16]} {row['flow_type']} {row['amount_minor']} {row.get('category_name') or '其他'} {row['note']}" for row in rows)))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected("查询流水", str(exc)))
 
     @filter.llm_tool(name="finance_prepare_reversal")
-    async def finance_prepare_reversal(self, event: AstrMessageEvent, transaction_id: int = 0, text: str = "") -> MessageEventResult:
-        """查找流水并生成撤销待确认令牌。
+    async def finance_prepare_reversal(self, event: AstrMessageEvent, transaction_id: str = "", text: str = "") -> MessageEventResult:
+        """查找流水并生成撤销待确认操作。回复确认、取消或修改即可继续。
 
         Args:
-            transaction_id(number): 要撤销的流水 ID。
-            text(string): 备注或自然语言描述；没有 ID 时用于定位最近一笔可撤销流水。
+            transaction_id(string): 要撤销的流水 ID，可为空并由文字描述定位。
+            text(string): 流水描述，例如“刚才那笔午饭”。
         """
         try:
             platform, sender = await self._tool_guard(event)
-            row = self.ledger_service.prepare_reversal(platform, sender, transaction_id, text)  # type: ignore[union-attr]
-            token = self.storage.pending(self._ledger_id(event), "reversal", {"transaction_id": int(row["id"])}, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-            yield event.plain_result(f"准备撤销流水 #{row['id']}，请确认令牌：{token}。令牌 {self.confirmation_ttl_minutes} 分钟内有效。")
+            normalized_id = self._integral(transaction_id, "transaction_id", minimum=1, optional=True, sentinel=0)
+            if not normalized_id and not str(text or "").strip():
+                result = self._ensure_awaiting(
+                    event,
+                    "reversal",
+                    {"transaction_id": 0, "text": ""},
+                    request_key=self._message_idempotency_key(event, {"action": "reversal", "no_id": True}),
+                )
+                if result:
+                    yield event.plain_result(result)
+                    return
+            row = self.ledger_service.prepare_reversal(platform, sender, normalized_id or 0, text)  # type: ignore[union-attr]
+            payload = {"transaction_id": int(row["id"])}
+            self._create_pending(
+                event,
+                "reversal",
+                payload,
+                summary=f"撤销流水 #{row['id']}（{row['flow_type']}，{self._format(self._ledger_id(event), int(row['amount_minor']))}）",
+                request_key=self._message_idempotency_key(event, {"action": "reversal", **payload}),
+            )
+            yield event.plain_result(self._pending_reply("reversal", payload))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected("撤销流水", str(exc)))
 
     @filter.llm_tool(name="finance_recurring_create")
-    async def finance_recurring_create(self, event: AstrMessageEvent, flow_type: str, amount: str, frequency: str, time_local: str = "22:00", category: str = "其他", note: str = "", weekday: int = -1, day_of_month: int = -1, month: int = -1, day: int = -1) -> MessageEventResult:
-        """创建每天、每周、每月或每年的固定收支，必须确认。
+    async def finance_recurring_create(self, event: AstrMessageEvent, flow_type: str = "", amount: str = "", frequency: str = "", time_local: str = "22:00", category: str = "其他", note: str = "", weekday: str = "", day_of_month: str = "", month: str = "", day: str = "") -> MessageEventResult:
+        """创建固定收支规则；参数不全时先追问，齐全后生成待确认操作。
 
         Args:
             flow_type(string): income 或 expense。
-            amount(string): 每次金额。
+            amount(string): 金额，例如 30 或 30.50。
             frequency(string): daily、weekly、monthly 或 yearly。
-            time_local(string): 当地执行时间 HH:MM。
+            time_local(string): 发生时间 HH:MM。
             category(string): 分类名称。
             note(string): 备注。
-            weekday(number): 每周星期，周一为 0；不使用时传 -1。
-            day_of_month(number): 每月日期；不使用时传 -1。
-            month(number): 每年月份；不使用时传 -1。
-            day(number): 每年日期；不使用时传 -1。
+            weekday(string): 每周星期几，周一为 0。
+            day_of_month(string): 每月几号。
+            month(string): 每年几月。
+            day(string): 每年几号。
         """
         try:
             await self._tool_guard(event)
-            if flow_type not in {"income", "expense"} or frequency not in {"daily", "weekly", "monthly", "yearly"}:
-                raise FinanceError("固定收支方向或频率无效。")
-            parse_time(time_local)
             ledger_id = self._ledger_id(event)
             ledger = self.storage.get_ledger(ledger_id)
-            parse_amount(amount, int(ledger["currency_precision"]))
-            category_id, _ = self.storage.category(ledger_id, category, flow_type, "ai")  # type: ignore[union-attr]
-            payload = {"flow_type": flow_type, "amount": amount, "category_id": category_id, "note": note, "frequency": frequency, "time_local": time_local, "timezone_name": ledger["timezone"], "weekday": None if weekday < 0 else weekday, "day_of_month": None if day_of_month < 0 else day_of_month, "month": None if month < 0 else month, "day": None if day < 0 else day}
-            token = self.storage.pending(ledger_id, "recurring_create", payload, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-            yield event.plain_result(f"固定收支规则待确认，令牌：{token}。确认后才会生效。")
+            fields = {"weekday": weekday, "day_of_month": day_of_month, "month": month, "day": day}
+            payload = self._recurring_payload(
+                flow_type, amount, frequency, time_local, category,
+                {**fields, "note": note, "timezone": ledger["timezone"]},
+                source="ai",
+            )
+            result = self._ensure_awaiting(
+                event,
+                "recurring_create",
+                payload,
+                request_key=self._message_idempotency_key(event, {"action": "recurring_create", "flow_type": flow_type, "amount": amount, "frequency": frequency}),
+            )
+            if result:
+                yield event.plain_result(result)
+                return
+            payload = self._validate_recurring_payload(ledger_id, payload)
+            self._create_pending(event, "recurring_create", payload)
+            yield event.plain_result(self._pending_reply("recurring_create", payload))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected(ACTION_LABELS["recurring_create"], str(exc)))
 
     @filter.llm_tool(name="finance_recurring_change")
-    async def finance_recurring_change(self, event: AstrMessageEvent, rule_id: int, action: str, amount: str = "", category: str = "", time_local: str = "", note: str = "", end_date: str = "") -> MessageEventResult:
-        """暂停、恢复或归档固定收支规则，必须确认。
+    async def finance_recurring_change(self, event: AstrMessageEvent, rule_id: str = "", action: str = "", amount: str = "", category: str = "", time_local: str = "", note: str = "", end_date: str = "", frequency: str = "", weekday: str = "", day_of_month: str = "", month: str = "", day: str = "") -> MessageEventResult:
+        """暂停、恢复、编辑或归档固定收支规则；参数不全时先追问。
 
         Args:
-            rule_id(number): 固定收支规则 ID。
-            action(string): pause、resume 或 archive。
-            amount(string): edit 时的新金额。
-            category(string): edit 时的新分类。
-            time_local(string): edit 时的新执行时间。
-            note(string): edit 时的新备注。
-            end_date(string): edit 时的新结束日期。
+            rule_id(string): 规则编号。
+            action(string): pause、resume、archive 或 edit。
+            amount(string): 新金额。
+            category(string): 新分类。
+            time_local(string): 新时间。
+            note(string): 新备注。
+            end_date(string): 新结束日期。
+            frequency(string): 新频率。
+            weekday(string): 新星期，周一为 0。
+            day_of_month(string): 新月内日期。
+            month(string): 新月份。
+            day(string): 新日期。
         """
         try:
             await self._tool_guard(event)
-            if action not in {"pause", "resume", "archive", "edit"}:
-                raise FinanceError("action 必须是 pause、resume、archive 或 edit。")
             ledger_id = self._ledger_id(event)
-            self.storage.recurring(ledger_id, rule_id)
-            fields = {"amount": amount, "category": category, "time_local": time_local, "note": note, "end_date": end_date}
-            if action == "edit" and not any(fields.values()):
-                raise FinanceError("edit 至少需要提供一个修改字段。")
-            if amount:
-                parse_amount(amount, int(self.storage.get_ledger(ledger_id)["currency_precision"]))
-            if time_local:
-                parse_time(time_local)
-            if end_date:
-                date.fromisoformat(end_date)
-            token = self.storage.pending(ledger_id, "recurring_change", {"rule_id": rule_id, "action": action, "fields": fields}, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-            yield event.plain_result(f"已生成固定收支变更待确认操作，令牌：{token}。")
+            normalized_rule_id = self._integral(rule_id, "rule_id", minimum=1, optional=True)
+            if action not in {"", "pause", "resume", "archive", "edit"}:
+                raise FinanceError("action 必须是 pause、resume、archive 或 edit。")
+            if normalized_rule_id is not None:
+                self.storage.recurring(ledger_id, normalized_rule_id)
+            fields = {"amount": amount, "category": category, "time_local": time_local, "note": note, "end_date": end_date, "frequency": frequency, "weekday": weekday, "day_of_month": day_of_month, "month": month, "day": day}
+            payload = {"rule_id": normalized_rule_id, "action": action, "fields": {key: value for key, value in fields.items() if value not in (None, "")}}
+            result = self._ensure_awaiting(
+                event,
+                "recurring_change",
+                payload,
+                request_key=self._message_idempotency_key(event, {"action": "recurring_change", "rule_id": str(normalized_rule_id)}),
+            )
+            if result:
+                yield event.plain_result(result)
+                return
+            if action == "edit":
+                payload = self._validate_recurring_change(ledger_id, payload)
+            self._create_pending(event, "recurring_change", payload)
+            yield event.plain_result(self._pending_reply("recurring_change", payload))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected(ACTION_LABELS["recurring_change"], str(exc)))
 
     @filter.llm_tool(name="finance_recurring_list")
     async def finance_recurring_list(self, event: AstrMessageEvent) -> MessageEventResult:
@@ -816,103 +1479,149 @@ class DisciplinedFinancePlugin(Star):
         try:
             await self._tool_guard(event)
             rows = self.storage.list_recurring(self._ledger_id(event))  # type: ignore[union-attr]
-            yield event.plain_result("没有固定收支规则。" if not rows else "\n".join(f"#{row['id']} {row['flow_type']} {row['amount_minor']} {row['frequency']} {row['time_local']} {row['next_run_at']}" for row in rows))
+            yield event.plain_result(query_prefix("没有固定收支规则。" if not rows else "\n".join(f"#{row['id']} {row['flow_type']} {row['amount_minor']} {row['frequency']} {row['time_local']} {row['next_run_at']}" for row in rows)))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected("查询固定收支", str(exc)))
 
     @filter.llm_tool(name="finance_goal_manage")
-    async def finance_goal_manage(self, event: AstrMessageEvent, action: str, name: str = "", target_amount: str = "", deadline: str = "", priority: int = 0, goal_id: int = 0) -> MessageEventResult:
-        """创建、编辑、查询或归档攒钱目标。
+    async def finance_goal_manage(self, event: AstrMessageEvent, action: str = "", name: str = "", target_amount: str = "", deadline: str = "", priority: str = "", goal_id: str = "") -> MessageEventResult:
+        """创建、编辑、查询或归档攒钱目标；创建和变更需要确认。
 
         Args:
             action(string): create、list、edit 或 archive。
             name(string): 目标名称。
             target_amount(string): 目标金额。
             deadline(string): 截止日期 YYYY-MM-DD。
-            priority(number): 优先级。
-            goal_id(number): 编辑或归档时的目标 ID。
+            priority(string): 优先级整数。
+            goal_id(string): 目标编号。
         """
         try:
             await self._tool_guard(event)
             ledger_id = self._ledger_id(event)
             if action == "list":
                 rows = self.goal_service.list(ledger_id)  # type: ignore[union-attr]
-                yield event.plain_result("没有攒钱目标。" if not rows else "\n".join(f"#{row['id']} {row['name']} {row['balance_minor']}/{row['target_amount_minor']}" for row in rows))
+                yield event.plain_result(query_prefix("没有攒钱目标。" if not rows else "\n".join(f"#{row['id']} {row['name']} {row['balance_minor']}/{row['target_amount_minor']}" for row in rows)))
                 return
-            if action == "create":
-                parse_amount(target_amount, int(self.storage.get_ledger(ledger_id)["currency_precision"]))
-                if deadline:
-                    date.fromisoformat(deadline)
-                token = self.storage.pending(ledger_id, "goal_create", {"name": name, "target_amount": target_amount, "deadline": deadline or None, "priority": priority}, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-                yield event.plain_result(f"创建目标待确认，令牌：{token}。")
-                return
-            if action not in {"edit", "archive"}:
+            precision = int(self.storage.get_ledger(ledger_id)["currency_precision"])
+            if action in {"", "create"}:
+                payload = {
+                    "name": name,
+                    "target_amount": target_amount,
+                    "deadline": self._validate_date(deadline, "截止日期"),
+                    "priority": self._integral(priority or "0", "priority"),
+                }
+                if target_amount:
+                    parse_amount(target_amount, precision)
+                intent = "goal_create"
+            elif action in {"edit", "archive"}:
+                normalized_goal_id = self._integral(goal_id, "goal_id", minimum=1, optional=True)
+                payload = {"goal_id": normalized_goal_id, "action": action}
+                if action == "edit":
+                    if name:
+                        payload["name"] = name
+                    if target_amount:
+                        parse_amount(target_amount, precision)
+                        payload["target_amount"] = target_amount
+                    if deadline:
+                        payload["deadline"] = self._validate_date(deadline, "截止日期")
+                    if priority:
+                        payload["priority"] = self._integral(priority, "priority")
+                intent = "goal_change"
+            else:
                 raise FinanceError("action 必须是 create、list、edit 或 archive。")
-            goal = next((row for row in self.storage.list_goals(ledger_id, include_archived=True) if int(row["id"]) == goal_id), None)
-            if not goal or goal["archived"]:
-                raise FinanceError("攒钱目标不存在或已归档。")
-            if target_amount:
-                parse_amount(target_amount, int(self.storage.get_ledger(ledger_id)["currency_precision"]))
-            if deadline:
-                date.fromisoformat(deadline)
-            token = self.storage.pending(ledger_id, "goal_change", {"goal_id": goal_id, "action": action, "name": name, "target_amount": target_amount, "deadline": deadline, "priority": priority}, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-            yield event.plain_result(f"目标变更待确认，令牌：{token}。")
+            result = self._ensure_awaiting(
+                event,
+                intent,
+                payload,
+                request_key=self._message_idempotency_key(event, {"action": intent, "goal_id": goal_id}),
+            )
+            if result:
+                yield event.plain_result(result)
+                return
+            self._create_pending(event, intent, payload)
+            yield event.plain_result(self._pending_reply(intent, payload))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected(ACTION_LABELS.get(action or "", "攒钱目标"), str(exc)))
 
     @filter.llm_tool(name="finance_goal_transfer")
-    async def finance_goal_transfer(self, event: AstrMessageEvent, goal_id: int, amount: str, direction: str = "deposit", note: str = "") -> MessageEventResult:
-        """向攒钱目标存钱或从目标取回，生成确认操作。
+    async def finance_goal_transfer(self, event: AstrMessageEvent, goal_id: str = "", amount: str = "", direction: str = "deposit", note: str = "") -> MessageEventResult:
+        """向攒钱目标存钱或从目标取回；参数不全时先追问。
 
         Args:
-            goal_id(number): 攒钱目标 ID。
-            amount(string): 转账金额。
-            direction(string): deposit 存入或 withdraw 取回。
+            goal_id(string): 目标编号。
+            amount(string): 金额。
+            direction(string): deposit 或 withdraw。
             note(string): 备注。
         """
         try:
             await self._tool_guard(event)
             ledger_id = self._ledger_id(event)
+            normalized_goal_id = self._integral(goal_id, "goal_id", minimum=1, optional=True)
             if direction not in {"deposit", "withdraw"}:
                 raise FinanceError("direction 必须是 deposit 或 withdraw。")
-            goal = next((row for row in self.storage.list_goals(ledger_id, include_archived=True) if int(row["id"]) == goal_id), None)
-            if not goal or goal["archived"]:
-                raise FinanceError("攒钱目标不存在或已归档。")
-            parse_amount(amount, int(self.storage.get_ledger(ledger_id)["currency_precision"]))
-            token = self.storage.pending(ledger_id, "goal_transfer", {"goal_id": goal_id, "amount": amount, "direction": direction, "note": note}, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-            yield event.plain_result(f"目标转账待确认，令牌：{token}。")
+            if normalized_goal_id is not None and amount:
+                goal = next((row for row in self.storage.list_goals(ledger_id, include_archived=True) if int(row["id"]) == normalized_goal_id), None)
+                if not goal or goal["archived"]:
+                    raise FinanceError("攒钱目标不存在或已归档。")
+                parse_amount(amount, int(self.storage.get_ledger(ledger_id)["currency_precision"]))
+            payload = {"goal_id": normalized_goal_id, "amount": amount, "direction": direction, "note": note}
+            result = self._ensure_awaiting(
+                event,
+                "goal_transfer",
+                payload,
+                request_key=self._message_idempotency_key(event, {"action": "goal_transfer", "goal_id": goal_id}),
+            )
+            if result:
+                yield event.plain_result(result)
+                return
+            self._create_pending(event, "goal_transfer", payload)
+            yield event.plain_result(self._pending_reply("goal_transfer", payload))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected(ACTION_LABELS["goal_transfer"], str(exc)))
 
     @filter.llm_tool(name="finance_category_manage")
-    async def finance_category_manage(self, event: AstrMessageEvent, action: str = "list", category_id: int = 0, target_id: int = 0, name: str = "") -> MessageEventResult:
-        """查询、重命名、合并或归档分类。
+    async def finance_category_manage(self, event: AstrMessageEvent, action: str = "list", category_id: str = "", target_id: str = "", name: str = "") -> MessageEventResult:
+        """查询、重命名、合并或归档分类；变更需要确认。
 
         Args:
             action(string): list、rename、merge 或 archive。
-            category_id(number): 分类 ID。
-            target_id(number): 合并目标分类 ID。
-            name(string): 重命名后的分类名称。
+            category_id(string): 操作分类编号。
+            target_id(string): 合并目标分类编号。
+            name(string): 新分类名称。
         """
         try:
             await self._tool_guard(event)
             ledger_id = self._ledger_id(event)
+            categories = self.category_service.list(ledger_id)  # type: ignore[union-attr]
             if action == "list":
-                rows = self.category_service.list(ledger_id)  # type: ignore[union-attr]
-                yield event.plain_result("分类：" + "、".join(row["name"] for row in rows))
+                yield event.plain_result(query_prefix("分类：" + "、".join(f"{row['id']}:{row['name']}" for row in categories)))
                 return
             if action not in {"rename", "merge", "archive"}:
                 raise FinanceError("action 必须是 list、rename、merge 或 archive。")
-            if not any(int(row["id"]) == category_id for row in self.category_service.list(ledger_id)):  # type: ignore[union-attr]
+            normalized_category_id = self._integral(category_id, "category_id", minimum=1, optional=True)
+            if normalized_category_id is not None and not any(int(row["id"]) == normalized_category_id for row in categories):
                 raise FinanceError("分类不存在或已归档。")
-            if action == "rename" and not name.strip():
-                raise FinanceError("重命名必须提供新名称。")
-            if action == "merge" and not any(int(row["id"]) == target_id for row in self.category_service.list(ledger_id)):  # type: ignore[union-attr]
-                raise FinanceError("合并目标分类不存在或已归档。")
-            token = self.storage.pending(ledger_id, "category_change", {"action": action, "category_id": category_id, "target_id": target_id, "name": name}, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-            yield event.plain_result(f"分类变更待确认，令牌：{token}。")
+            payload: dict[str, Any] = {"action": action, "category_id": normalized_category_id, "target_id": 0, "name": ""}
+            if action == "rename":
+                payload["name"] = name
+            if action == "merge":
+                normalized_target_id = self._integral(target_id, "target_id", minimum=1, optional=True)
+                if normalized_target_id is not None and not any(int(row["id"]) == normalized_target_id for row in categories):
+                    raise FinanceError("合并目标分类不存在或已归档。")
+                payload["target_id"] = normalized_target_id
+            result = self._ensure_awaiting(
+                event,
+                "category_change",
+                payload,
+                request_key=self._message_idempotency_key(event, {"action": "category_change", "case": action, "category_id": category_id}),
+            )
+            if result:
+                yield event.plain_result(result)
+                return
+            self._create_pending(event, "category_change", payload)
+            yield event.plain_result(self._pending_reply("category_change", payload))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected(ACTION_LABELS["category_change"], str(exc)))
 
     @filter.llm_tool(name="finance_report")
     async def finance_report(self, event: AstrMessageEvent, period: str = "month") -> MessageEventResult:
@@ -929,53 +1638,127 @@ class DisciplinedFinancePlugin(Star):
             if chart:
                 yield event.image_result(chart)
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected("生成报告", str(exc)))
 
     @filter.llm_tool(name="finance_report_subscribe")
-    async def finance_report_subscribe(self, event: AstrMessageEvent, frequency: str, time_local: str = "22:00", action: str = "subscribe", weekday: int = 6) -> MessageEventResult:
-        """订阅、修改或取消日报、周报或月报，必须确认。
+    async def finance_report_subscribe(self, event: AstrMessageEvent, frequency: str = "", time_local: str = "", action: str = "subscribe", weekday: str = "") -> MessageEventResult:
+        """订阅、修改或取消日报、周报或月报；参数不全时先追问。
 
         Args:
             frequency(string): day、week 或 month。
-            time_local(string): 当地发送时间 HH:MM。
+            time_local(string): 本地发送时间 HH:MM。
             action(string): subscribe、update 或 unsubscribe。
-            weekday(number): 周报发送星期，周一为 0。
+            weekday(string): 周报星期几，周一为 0。
         """
         try:
             await self._tool_guard(event)
-            if frequency not in {"day", "week", "month"} or action not in {"subscribe", "update", "unsubscribe"}:
-                raise FinanceError("报告频率或动作无效。")
-            parse_time(time_local)
-            if not 0 <= weekday <= 6:
-                raise FinanceError("weekday 必须是 0 到 6。")
-            token = self.storage.pending(self._ledger_id(event), "report_subscription", {"frequency": frequency, "time_local": time_local, "action": action, "weekday": weekday, "unified_msg_origin": event.unified_msg_origin}, self.confirmation_ttl_minutes)  # type: ignore[union-attr]
-            yield event.plain_result(f"定时报告变更待确认，令牌：{token}。")
+            payload = {"frequency": frequency, "action": action, "time_local": time_local, "weekday": weekday}
+            result = self._ensure_awaiting(
+                event,
+                "report_subscription",
+                payload,
+                request_key=self._message_idempotency_key(event, {"action": "report_subscription", "frequency": frequency, "case": action}),
+            )
+            if result:
+                yield event.plain_result(result)
+                return
+            payload = self._report_subscription_payload(event, frequency, action, time_local, weekday)
+            self._create_pending(event, "report_subscription", payload)
+            yield event.plain_result(self._pending_reply("report_subscription", payload))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected(ACTION_LABELS["report_subscription"], str(exc)))
 
     @filter.llm_tool(name="finance_confirm_action")
-    async def finance_confirm_action(self, event: AstrMessageEvent, token: str) -> MessageEventResult:
-        """执行之前生成的待确认操作。
+    async def finance_confirm_action(self, event: AstrMessageEvent, target: str = "", instruction: str = "") -> MessageEventResult:
+        """确认当前会话中的待确认操作；没有目标时仅有一项即可直接确认。
 
         Args:
-            token(string): 待确认操作令牌。
+            target(string): 可选序号或动作关键词。
+            instruction(string): 用户的自然语言确认意图。
         """
         try:
             self._ensure_private(event)
-            yield event.plain_result(self._confirm(event, token))
+            if target and self._looks_like_legacy_reference(target):
+                yield event.plain_result("旧版操作参数已停用。请直接发送确认；有多项时使用序号或动作关键词。")
+                return
+            raw_selector = target.strip() or instruction.strip()
+            selector = None if raw_selector.casefold() in {"确认", "确定", "好", "可以", "执行", "是"} else raw_selector or None
+            yield event.plain_result(self._confirm(event, selector))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected("确认待确认操作", str(exc)))
 
     @filter.llm_tool(name="finance_cancel_action")
-    async def finance_cancel_action(self, event: AstrMessageEvent, token: str) -> MessageEventResult:
-        """取消之前生成的待确认操作。
+    async def finance_cancel_action(self, event: AstrMessageEvent, target: str = "", instruction: str = "") -> MessageEventResult:
+        """取消当前会话中的待确认操作；没有目标时仅有一项即可直接取消。
 
         Args:
-            token(string): 待取消操作令牌。
+            target(string): 可选序号或动作关键词。
+            instruction(string): 用户的自然语言取消意图。
         """
         try:
             await self._tool_guard(event)
-            self.storage.cancel_pending(self._ledger_id(event), token)  # type: ignore[union-attr]
-            yield event.plain_result("已取消待确认操作。")
+            if target and self._looks_like_legacy_reference(target):
+                yield event.plain_result("旧版操作参数已停用。请直接发送取消；有多项时使用序号或动作关键词。")
+                return
+            raw_selector = target.strip() or instruction.strip()
+            selector = None if raw_selector.casefold() in {"取消", "算了", "不要了", "不要", "否"} else raw_selector or None
+            yield event.plain_result(self._cancel_pending(event, selector))
         except FinanceError as exc:
-            yield event.plain_result(f"操作未完成：{exc}")
+            yield event.plain_result(self._rejected("取消待确认操作", str(exc)))
+
+    @filter.llm_tool(name="finance_modify_action")
+    async def finance_modify_action(
+        self,
+        event: AstrMessageEvent,
+        target: str = "",
+        instruction: str = "",
+        flow_type: str = "",
+        amount: str = "",
+        category: str = "",
+        time_local: str = "",
+        note: str = "",
+        name: str = "",
+        target_amount: str = "",
+        deadline: str = "",
+        priority: str = "",
+        weekday: str = "",
+        day_of_month: str = "",
+        month: str = "",
+        day: str = "",
+        frequency: str = "",
+    ) -> MessageEventResult:
+        """修改当前会话中的待确认操作，空字段保持原值。
+
+        Args:
+            target(string): 可选序号或动作关键词。
+            instruction(string): 自然语言字段修改，例如 amount=35 或 day_of_month=25。
+            flow_type(string): 新方向 income 或 expense。
+            amount(string): 新金额。
+            category(string): 新分类。
+            time_local(string): 新时间。
+            note(string): 新备注。
+            name(string): 新目标名称。
+            target_amount(string): 新目标金额。
+            deadline(string): 新截止日期。
+            priority(string): 新优先级。
+            weekday(string): 新星期，周一为 0。
+            day_of_month(string): 新月内日期。
+            month(string): 新月份。
+            day(string): 新日。
+            frequency(string): 新周期。
+        """
+        try:
+            await self._tool_guard(event)
+            if target and self._looks_like_legacy_reference(target):
+                yield event.plain_result("旧版操作参数已停用。请直接发送修改；有多项时使用序号或动作关键词。")
+                return
+            changes = {
+                "flow_type": flow_type, "amount": amount, "category": category, "time_local": time_local,
+                "note": note, "name": name, "target_amount": target_amount, "deadline": deadline,
+                "priority": priority, "weekday": weekday, "day_of_month": day_of_month,
+                "month": month, "day": day, "frequency": frequency,
+            }
+            selector = target.strip() or None
+            yield event.plain_result(self._modify_pending(event, selector, instruction, **changes))
+        except FinanceError as exc:
+            yield event.plain_result(self._rejected("修改待确认操作", str(exc)))

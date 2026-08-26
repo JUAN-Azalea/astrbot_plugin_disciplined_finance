@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def apply_migrations(connection: sqlite3.Connection) -> None:
@@ -139,4 +139,39 @@ def apply_migrations(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))"
         )
         connection.execute("PRAGMA user_version = 1")
+        current = 1
+    if current < 2:
+        existing_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(pending_actions)").fetchall()
+        }
+        if "session_origin" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN session_origin TEXT")
+        if "request_key" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN request_key TEXT")
+        if "summary" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+        if "payload_version" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN payload_version INTEGER NOT NULL DEFAULT 1")
+        if "revision" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        if "result_text" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN result_text TEXT")
+        if "error_text" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN error_text TEXT")
+        if "updated_at" not in existing_columns:
+            connection.execute("ALTER TABLE pending_actions ADD COLUMN updated_at TEXT")
+        connection.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_pending_session_status
+                ON pending_actions(session_origin, status, expires_at, id);
+            CREATE INDEX IF NOT EXISTS idx_pending_ledger_status
+                ON pending_actions(ledger_id, status, expires_at, id);
+            CREATE INDEX IF NOT EXISTS idx_pending_request
+                ON pending_actions(session_origin, request_key, status);
+            """
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, datetime('now'))"
+        )
+        connection.execute("PRAGMA user_version = 2")
 

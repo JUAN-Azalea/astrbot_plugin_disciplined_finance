@@ -8,6 +8,7 @@ from .domain import (
     FinanceError,
     iso_utc,
     next_recurring_datetime,
+    normalize_integral,
     parse_amount,
     parse_time,
     tzinfo,
@@ -44,6 +45,18 @@ class RecurringService:
             raise FinanceError("固定收支只能是 income 或 expense。")
         if frequency not in {"daily", "weekly", "monthly", "yearly"}:
             raise FinanceError("频率必须是 daily、weekly、monthly 或 yearly。")
+        weekday = normalize_integral(weekday, name="weekday", minimum=0, maximum=6, optional=True)
+        day_of_month = normalize_integral(
+            day_of_month, name="day_of_month", minimum=1, maximum=31, optional=True
+        )
+        month = normalize_integral(month, name="month", minimum=1, maximum=12, optional=True)
+        day = normalize_integral(day, name="day", minimum=1, maximum=31, optional=True)
+        if frequency == "weekly" and weekday is None:
+            raise FinanceError("每周固定收支必须提供 weekday。")
+        if frequency == "monthly" and day_of_month is None:
+            raise FinanceError("每月固定收支必须提供 day_of_month。")
+        if frequency == "yearly" and (month is None or day is None):
+            raise FinanceError("每年固定收支必须同时提供 month 和 day。")
         local_zone = tzinfo(timezone_name)
         now_local = utc_now().astimezone(local_zone)
         run_time = parse_time(time_local)
@@ -123,6 +136,7 @@ class RecurringService:
                 occurred_at=rule["next_run_at"],
                 source="recurring",
                 idempotency_key=key,
+                recurring_rule_id=int(rule["id"]),
             )
             results.append(row)
             local_after = run_at.astimezone(tzinfo(rule["timezone"]))

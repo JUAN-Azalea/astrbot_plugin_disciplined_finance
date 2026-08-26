@@ -5,10 +5,11 @@
     "default": 5,
     "hint": "建议 5-60 秒"
   },
-  "confirmation_ttl_minutes": {
+  "pending_action_ttl_minutes": {
     "type": "int",
-    "description": "确认令牌有效期（分钟）",
-    "default": 10
+    "description": "待确认操作有效期（分钟）",
+    "default": 10,
+    "hint": "必须是至少为 1 的整数"
   },
   "ai_timeout_seconds": {
     "type": "int",

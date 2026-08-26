@@ -16,6 +16,38 @@ class FinanceError(ValueError):
     """Expected user-facing validation or business-rule error."""
 
 
+def normalize_integral(
+    value: object,
+    *,
+    name: str,
+    minimum: int | None = None,
+    maximum: int | None = None,
+    optional: bool = False,
+    sentinel: int | None = None,
+) -> int | None:
+    """Normalize integer-like tool input without silently truncating values."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if optional:
+            return None
+        raise FinanceError(f"{name}必须是整数。")
+    if isinstance(value, bool):
+        raise FinanceError(f"{name}必须是整数。")
+    try:
+        parsed = Decimal(str(value).strip() if isinstance(value, str) else str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise FinanceError(f"{name}必须是整数。") from exc
+    if not parsed.is_finite() or parsed != parsed.to_integral_value():
+        raise FinanceError(f"{name}必须是整数。")
+    result = int(parsed)
+    if sentinel is not None and result == sentinel:
+        return None
+    if minimum is not None and result < minimum:
+        raise FinanceError(f"{name}不能小于 {minimum}。")
+    if maximum is not None and result > maximum:
+        raise FinanceError(f"{name}不能大于 {maximum}。")
+    return result
+
+
 def normalize_text(value: str) -> str:
     value = unicodedata.normalize("NFKC", str(value or ""))
     value = re.sub(r"[\s\u3000]+", " ", value).strip().casefold()
@@ -114,6 +146,15 @@ def next_recurring_datetime(
 ) -> datetime:
     """Return the next local scheduled instant after the given local instant."""
     frequency = frequency.lower()
+    if frequency == "weekly" and weekday is not None:
+        weekday = normalize_integral(weekday, name="weekday", minimum=0, maximum=6)
+    if frequency == "monthly" and day_of_month is not None:
+        day_of_month = normalize_integral(day_of_month, name="day_of_month", minimum=1, maximum=31)
+    if frequency == "yearly":
+        if month is not None:
+            month = normalize_integral(month, name="month", minimum=1, maximum=12)
+        if day is not None:
+            day = normalize_integral(day, name="day", minimum=1, maximum=31)
     candidate_date: date
     if frequency == "daily":
         candidate_date = after_local.date()
