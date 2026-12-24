@@ -120,3 +120,9 @@
 固定收支按账本时区运行，重启后会进行幂等补记；到期实际记账产生带 `recurring_rule_id` 的 `transactions` 流水，因此报表能区分固定收支与非固定收支。报告中的金额和统计由插件计算，AI 只负责解释建议；AI 不可用时仍发送确定性报告。报告可附带 HTML 渲染图表，渲染或发送失败时自动退化为纯文本。
 
 首版不包含多币种汇率、多账户、共享账本、银行同步、OCR、独立 WebUI、投资、借贷或税务建议。
+
+## 开源协议
+
+本项目采用 **[MITNC-1.0](LICENSE)**（MIT + NO CLAUDE License，`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）协议发布。
+
+标准协议文本源自官方仓库 [`the-shop/mitnc`](https://github.com/the-shop/mitnc)，完整条款与限制见根目录 [LICENSE](LICENSE) 文件。
